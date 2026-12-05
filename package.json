@@ -37,5 +37,5 @@
     "test:integration": "bun scripts/test-provider-integration.js",
     "test:catalog": "bun scripts/test-provider-catalog.js"
   },
-  "version": "2.6.0"
+  "version": "2.6.1"
 }
