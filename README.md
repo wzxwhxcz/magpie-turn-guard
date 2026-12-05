@@ -65,7 +65,7 @@ summary prompt through Magpie** when either reaches its threshold:
   Magpie on timeout. The client can retry while the summary finishes; it
   may still end the task if its retry budget expires. No history is dropped
   without a summary, and no token usage is fabricated to trigger compaction.
-- Background jobs have an independent timeout (`compactTimeoutMs`, 210 s
+- Background jobs have an independent timeout (`compactTimeoutMs`, 235 s
   by default), including reading the summary response. Expired jobs are
   cancelled and removed so a later request can start another attempt.
   Returning from the foreground hook does not cancel its background job.
@@ -178,7 +178,10 @@ must name a **direct** `provider/model`: wrapper and group references are
 rejected to avoid recursive summaries. When `compactModel` is empty, the
 primary summary uses `xingchi/gpt-6.1-sol`. Magpie's own summary timeout still
 applies; increasing `compactTimeoutMs` does not bypass Magpie's four-minute
-timeout. The wrapper requires full history (an unresolved
+timeout. The defaults (150 s primary + 75 s backup, 235 s total) stay inside
+that window so a slow Xingchi summary still lands before Magpie and Codex give
+up; a summary that needs longer than 150 s wastes a slice and falls back.
+The wrapper requires full history (an unresolved
 `previous_response_id` is rejected) and does not accept `compaction_trigger`
 requests addressed to it.
 
@@ -221,11 +224,11 @@ Set via magpie plugin options (JSON):
 | `keepRecentTurns` | `20` | Model turns kept verbatim in the tail |
 | `compactModel` | `""` | Model for the compaction side request; empty = the request's own model |
 | `compactReasoningEffort` | `"low"` | Reasoning effort for compaction side requests; empty = omit |
-| `compactTimeoutMs` | `210000` | Total lifetime of one background fold, including all slices and reading responses |
-| `primaryAttemptTimeoutMs` | `90000` | Per-slice timeout for the primary summary model |
+| `compactTimeoutMs` | `235000` | Total lifetime of one background fold, including all slices and reading responses |
+| `primaryAttemptTimeoutMs` | `150000` | Per-slice timeout for the primary summary model |
 | `fallbackEnabled` | `false` | Try the selected backup model after a primary failure |
 | `fallbackModel` | `""` | Direct `provider/model` used only for summary generation |
-| `fallbackAttemptTimeoutMs` | `90000` | Per-slice timeout for the backup summary model |
+| `fallbackAttemptTimeoutMs` | `75000` | Per-slice timeout for the backup summary model |
 | `localFallbackEnabled` | `false` | Allow a lossy local recovery item after both model paths fail or the total deadline expires |
 | `retryCooldownMs` | `15000` | Backoff window after a non-timeout compaction failure to avoid tripping Magpie's 3-strike lockout |
 | `gatewayUrl` | `http://127.0.0.1:3425/v1` | Gateway base URL for the side request |
