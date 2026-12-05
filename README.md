@@ -2,7 +2,9 @@
 
 A [magpie](https://github.com/yetone/magpie) gateway plugin that folds long
 Codex histories before they hit a provider's message/turn caps. It combines an
-asynchronous summary hook with a synchronous check before provider routing.
+asynchronous summary hook with a synchronous check before provider routing,
+and a `guarded-xingchi/gpt-6.1-sol` provider for protection **only after a
+routing group selects Xingchi**. No Magpie source changes are required.
 
 This hook folds history **inside the gateway**. It does not start the Codex
 client's native compaction lifecycle, update its local history, or produce its
@@ -63,7 +65,7 @@ summary prompt through Magpie** when either reaches its threshold:
   Magpie on timeout. The client can retry while the summary finishes; it
   may still end the task if its retry budget expires. No history is dropped
   without a summary, and no token usage is fabricated to trigger compaction.
-- Background jobs have an independent timeout (`compactTimeoutMs`, 270 s
+- Background jobs have an independent timeout (`compactTimeoutMs`, 210 s
   by default), including reading the summary response. Expired jobs are
   cancelled and removed so a later request can start another attempt.
   Returning from the foreground hook does not cancel its background job.
@@ -102,9 +104,13 @@ magpie plugin add /path/to/magpie-turn-guard
 magpie plugin options /path/to/magpie-turn-guard '{"gatewayTimeoutMs":30000,"userThreshold":18,"turnThreshold":90}'
 ```
 
-Options can also be edited in the magpie GUI: Plugins page → the
-"turn-guard" row → options editor (JSON, prefilled from the package
-template or the saved values).
+Configure all thresholds, primary/backup summary models, timeouts, and local
+recovery directly via Magpie's plugin options JSON (in `plugins.json` or
+Magpie's Settings → Plugins JSON editor). There is no separate settings page
+or local loopback server/port. Fallback is disabled by default; set
+`fallbackEnabled: true` and a direct `fallbackModel` to enable a backup
+summary model, and enable `localFallbackEnabled: true` separately if you want
+lossy local recovery as the final degraded path.
 
 The gateway bearer token is read at runtime from `~/.codex/config.toml`
 (`[model_providers.magpie] experimental_bearer_token`); no secret is stored
@@ -112,6 +118,73 @@ in the plugin. Fold state is kept outside the plugin directory in
 `~/.config/magpie/turn-guard-state.json` (falling back to `~/.cache/magpie/`
 or temp dir) so state writes never trigger Magpie's path-plugin hot-reload
 watcher (`pathstamp.go`) and kill in-flight background folds.
+
+## Compact only when a group falls back to Xingchi
+
+The global hook sees `group/<id>` before Magpie picks a member. Keep
+`providers: ["xingchi"]`: do **not** add `group` to that allowlist. Instead,
+put this package's provider in the group where the original Xingchi member
+was. Casa then receives the original history and starts no turn-guard
+compaction. Only a try on the guarded member runs the guard.
+
+```sh
+magpie plugin add /path/to/magpie-turn-guard
+magpie plugin login guarded-xingchi --no-open
+
+magpie group add "GPT-6.2 Astra" models=casa/gpt-6.2-astra,guarded-xingchi/gpt-6.1-sol routing=order stays=turn
+magpie group add "GPT-6.2 Sol" models=casa/gpt-6.2-sol,casa/gpt-6.1-sol,guarded-xingchi/gpt-6.1-sol routing=order stays=turn
+magpie group add "GPT-6.1 Sol" models=guarded-xingchi/gpt-6.1-sol routing=order stays=turn
+```
+
+`group add` replaces a group with the same name. To preserve an existing
+group's other settings, update only its members instead:
+
+```sh
+magpie group set gpt-6.2-sol name='GPT-6.2 Sol' models=casa/gpt-6.2-sol,casa/gpt-6.1-sol,guarded-xingchi/gpt-6.1-sol
+```
+
+The group label follows the model's display capitalization. Its routing ID
+stays lowercase (for example, `group/gpt-6.2-astra`), and provider/model IDs
+remain exactly as Magpie lists them.
+
+Enabling the local provider uses Magpie's keyless API sign-in method and
+also works with account discovery disabled. It saves a
+non-secret activation marker, not a Xingchi credential. For main inference,
+`guarded-xingchi` reads the `xingchi` entry from Magpie's
+`~/.config/magpie/providers.json` at runtime (reusing its upstream `responses`
+URL, API key, and custom `headers` such as `Originator` / `User-Agent`) and
+connects **directly to Xingchi's upstream endpoint** with the bare model ID
+(`gpt-6.1-sol`). Compaction side requests still go through Magpie's gateway
+using the bearer token from `~/.codex/config.toml` so any configured direct
+primary/fallback provider can generate sealed summaries. There is no separate
+server or daemon to run.
+
+The guarded provider declares the Responses API; Magpie translates supported
+client APIs into it. It uses the same validated, incremental cache and sliced
+compaction as the direct-request hook. Near the caps, its fetch can await the
+whole bounded compression job instead of returning after the hook's 25-second
+foreground wait. It never forwards over-cap inference history when a summary
+fails, times out, or is a degraded local fallback. It forwards an inference
+once, preserving its response status, headers and stream; it does not retry
+upstream inference errors. Cancelling a caller cancels its wait and forwarded
+inference. A provider-only summary is cancelled when its last waiting caller
+leaves; a background summary owned by the original hook is kept for reuse.
+
+Main inference goes directly to Xingchi's upstream endpoint rather than looping
+back through Magpie's gateway, so each request is recorded once in Magpie's
+routing and usage logs, preserves the caller's original `agent` identity, and
+does not re-run gateway hooks. `compactModel` and `fallbackModel`, when set,
+must name a **direct** `provider/model`: wrapper and group references are
+rejected to avoid recursive summaries. When `compactModel` is empty, the
+primary summary uses `xingchi/gpt-6.1-sol`. Magpie's own summary timeout still
+applies; increasing `compactTimeoutMs` does not bypass Magpie's four-minute
+timeout. The wrapper requires full history (an unresolved
+`previous_response_id` is rejected) and does not accept `compaction_trigger`
+requests addressed to it.
+
+Rollback: replace `guarded-xingchi/gpt-6.1-sol` with
+`xingchi/gpt-6.1-sol` in the affected groups. Direct Xingchi protection remains
+available throughout; there is no need to delete summary state.
 
 ## Install the Codex native-compaction plugin
 
@@ -148,7 +221,12 @@ Set via magpie plugin options (JSON):
 | `keepRecentTurns` | `20` | Model turns kept verbatim in the tail |
 | `compactModel` | `""` | Model for the compaction side request; empty = the request's own model |
 | `compactReasoningEffort` | `"low"` | Reasoning effort for compaction side requests; empty = omit |
-| `compactTimeoutMs` | `270000` | Total lifetime of one background fold, including all slices and reading responses |
+| `compactTimeoutMs` | `210000` | Total lifetime of one background fold, including all slices and reading responses |
+| `primaryAttemptTimeoutMs` | `90000` | Per-slice timeout for the primary summary model |
+| `fallbackEnabled` | `false` | Try the selected backup model after a primary failure |
+| `fallbackModel` | `""` | Direct `provider/model` used only for summary generation |
+| `fallbackAttemptTimeoutMs` | `90000` | Per-slice timeout for the backup summary model |
+| `localFallbackEnabled` | `false` | Allow a lossy local recovery item after both model paths fail or the total deadline expires |
 | `retryCooldownMs` | `15000` | Backoff window after a non-timeout compaction failure to avoid tripping Magpie's 3-strike lockout |
 | `gatewayUrl` | `http://127.0.0.1:3425/v1` | Gateway base URL for the side request |
 | `gatewayTimeoutMs` | (host option) | The host clamps it to at most 30000 ms — that is the whole hook chain's budget. Folding itself runs in the background (see below), so 30000 is right. |
@@ -164,16 +242,37 @@ path) and no longer applies to v2.
 
 ```sh
 bun run test
+
+# Optional: actual Magpie plugin host, catalog and group validation
+bun run test:catalog
+
+# Optional: full group fallback, temporary configuration, mock upstreams only
+bun run test:integration
 ```
 
-The gateway regression suite copies the actual modules into isolated temporary
-homes and uses fake summary responses. It checks that folded raw history
+The gateway and provider regression suites copy the actual modules into isolated temporary
+homes and use fake summary responses. They check that folded raw history
 disappears from the outgoing request, that cached summaries survive another user
 message and host restart, that stalled jobs expire, that late jobs cannot
 overwrite a new summary, that incremental/sliced compaction preserves
 instructions and tool boundaries, and that raw 100/105-turn requests get 503
 instead of reaching the provider. Only the 25 s foreground wait is accelerated
 to 5 ms; no real model, credentials, Magpie state, or user session is used.
+
+The provider cases also check that Casa/group requests bypass the global
+guard, provider requests wait for summaries, an unusable summary never sends
+over-cap inference, cancellation respects shared jobs, client authentication
+headers do not leak, and response errors/streams pass through once. The catalog
+check runs the real installed Magpie host with account discovery off, enables
+the keyless provider, and verifies its model can be used in a group without
+making any inference request.
+
+Validation on 2026-12-05: all 19 legacy compaction scenarios, 23 direct-upstream
+provider regression scenarios, and `test:catalog` passed. Direct-upstream
+routing (`group/gpt-6.1-sol` → `guarded-xingchi` → Xingchi upstream) was also
+verified live against Magpie: single routing & usage entry (no double-count),
+preserved caller `agent` identity, custom upstream headers applied, and
+`workbuddy/deepseek-v4.1-flash` compaction fallback verified end-to-end.
 
 The Codex plugin has a separate integration suite, which requires the Codex CLI
 on `PATH` and uses an isolated temporary home plus a local fake model:

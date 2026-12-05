@@ -1,5 +1,6 @@
 {
-  "description": "Magpie gateway hook: folds long Codex sessions with Codex's own compaction before a provider's user-message / model-turn cap rejects them.",
+  "description": "Magpie history guard with direct-request hooks and a provider that compacts only when routing selects Xingchi.",
+  "main": "./turn-guard.provider.mjs",
   "magpie": {
     "hooks": "turn-guard.hooks.js",
     "middleware": "turn-guard.gateway.js",
@@ -7,7 +8,13 @@
     "options": {
       "compactModel": "",
       "compactReasoningEffort": "low",
-      "compactTimeoutMs": 270000,
+      "compactTimeoutMs": 210000,
+      "primaryAttemptTimeoutMs": 90000,
+      "fallbackAttemptTimeoutMs": 90000,
+      "fallbackEnabled": false,
+      "fallbackModel": "",
+      "localFallbackEnabled": false,
+      "localRecoveryRetryMs": 60000,
       "gatewayTimeoutMs": 30000,
       "gatewayUrl": "http://127.0.0.1:3425/v1",
       "keepRecentTurns": 20,
@@ -26,7 +33,9 @@
   "name": "turn-guard",
   "private": false,
   "scripts": {
-    "test": "bun scripts/test-hook-compaction.js"
+    "test": "bun scripts/test-hook-compaction.js && bun scripts/test-provider.js",
+    "test:integration": "bun scripts/test-provider-integration.js",
+    "test:catalog": "bun scripts/test-provider-catalog.js"
   },
-  "version": "2.4.0"
+  "version": "2.6.0"
 }

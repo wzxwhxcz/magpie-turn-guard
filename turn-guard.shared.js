@@ -9,10 +9,49 @@ export const DEFAULTS = {
   keepRecentTurns: 20,
   compactModel: "",
   compactReasoningEffort: "low",
-  compactTimeoutMs: 270000,
+  compactTimeoutMs: 210000,
+  primaryAttemptTimeoutMs: 90000,
+  fallbackAttemptTimeoutMs: 90000,
+  fallbackEnabled: false,
+  fallbackModel: "",
+  localFallbackEnabled: false,
+  localRecoveryRetryMs: 60000,
   retryCooldownMs: 15000,
   gatewayUrl: "http://127.0.0.1:3425/v1",
 };
+
+export function validateOptions(options = {}) {
+  const opts = { ...DEFAULTS, ...options };
+  for (const key of ["compactModel", "fallbackModel"]) {
+    const value = opts[key];
+    if (typeof value !== "string" || (value && (!/^[^/\s]+\/[^\s]+$/.test(value) ||
+        ["guarded-xingchi", "group", "auto"].includes(value.split("/")[0])))) {
+      throw new Error(`${key} must name a direct provider/model, not a routing group or guarded-xingchi`);
+    }
+  }
+  for (const key of ["fallbackEnabled", "localFallbackEnabled"]) {
+    if (typeof opts[key] !== "boolean") throw new Error(`${key} must be a boolean`);
+  }
+  if (opts.fallbackEnabled && !opts.fallbackModel) throw new Error("启用备用模型前请选择模型");
+  if (opts.fallbackEnabled && opts.fallbackModel === (opts.compactModel || "xingchi/gpt-6.1-sol")) {
+    throw new Error("主模型与备用模型不能相同");
+  }
+  if (![opts.userCap, opts.turnCap, opts.userThreshold, opts.turnThreshold, opts.keepRecentUsers,
+    opts.keepRecentTurns, opts.compactTimeoutMs, opts.primaryAttemptTimeoutMs,
+    opts.fallbackAttemptTimeoutMs, opts.localRecoveryRetryMs].every((n) => Number.isInteger(n) && n > 0) ||
+    opts.userCap < 4 || opts.turnCap < 6 || opts.userThreshold >= opts.userCap || opts.turnThreshold >= opts.turnCap ||
+    opts.keepRecentUsers >= opts.userCap - 2 || opts.keepRecentTurns >= opts.turnCap - 1 ||
+    !Number.isFinite(opts.retryCooldownMs) || opts.retryCooldownMs < 0) {
+    throw new Error("turn-guard limits must be positive integers with thresholds and retained history below the caps");
+  }
+  if (!Array.isArray(opts.providers) || opts.providers.some((p) => typeof p !== "string" || !p)) throw new Error("providers must be a list of provider ids");
+  const url = new URL(opts.gatewayUrl);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("gatewayUrl must be an HTTP(S) base URL without credentials, query or fragment");
+  }
+  opts.gatewayUrl = url.href.replace(/\/$/, "");
+  return opts;
+}
 
 export function isUserMsg(item) {
   return item && item.role === "user" && (item.type === "message" || item.type === undefined);

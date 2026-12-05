@@ -32,7 +32,7 @@ import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   DEFAULTS, isUserMsg, isAssistantMsg, isClientMsg, isCompaction, isTrigger,
-  MODEL_SIDE, TOOL_OUT, countStats, atCap,
+  MODEL_SIDE, TOOL_OUT, countStats, atCap, validateOptions,
 } from "./turn-guard.shared.js";
 
 function resolveHome() {
@@ -149,7 +149,7 @@ function saveState(state) {
   return false;
 }
 
-function gatewayToken() {
+export function gatewayToken() {
   try {
     const toml = readFileSync(CODEX_CONFIG, "utf8");
     const idx = toml.indexOf("[model_providers.magpie]");
@@ -261,6 +261,7 @@ async function callCompaction(inputItems, model, reqMeta, opts, signal) {
     signal,
     headers: {
       "Content-Type": "application/json",
+      "User-Agent": "turn-guard-compact/2.7",
       ...(token ? { Authorization: "Bearer " + token } : {}),
     },
     body: JSON.stringify(payloadBody),
@@ -305,9 +306,80 @@ async function callCompaction(inputItems, model, reqMeta, opts, signal) {
   return out;
 }
 
-export async function onRequest(body, ctx) {
+function messageText(item) {
+  if (typeof item?.content === "string") return item.content;
+  if (!Array.isArray(item?.content)) return "";
+  return item.content.map((p) => typeof p?.text === "string" ? p.text : "").filter(Boolean).join("\n");
+}
+
+// No model is involved. Keep whole recent user messages within 80 KB, plus
+// the last assistant message. It is deliberately marked as lossy recovery.
+function localRecovery(items) {
+  const expanded = items.map((item) => isCompaction(item) ? toLiveItem(item) : item).filter(Boolean);
+  const users = expanded.filter(isUserMsg).map(messageText).filter(Boolean);
+  let bytes = 0, from = users.length;
+  while (from > 0 && bytes + Buffer.byteLength(users[from - 1]) <= 80000) {
+    bytes += Buffer.byteLength(users[--from]);
+  }
+  const last = expanded.filter(isAssistantMsg).map(messageText).filter(Boolean).at(-1);
+  const text = "turn-guard local recovery: model compaction failed. This is NOT a model summary. " +
+    "Tool outputs and intermediate progress may be missing. Inspect the workspace and verify current state before continuing.\n\n" +
+    `## Recent user messages (${users.length - from}/${users.length})\n` + users.slice(from).join("\n\n") +
+    (last ? "\n\n## Last assistant reply\n" + last : "");
+  return { type: "compaction", encrypted_content: MAGPIE_SEAL_MARK + Buffer.from(text).toString("base64") };
+}
+
+async function compactWithFallback(items, target, reqMeta, opts, signal, deadline) {
+  const models = [{ model: target, ms: opts.primaryAttemptTimeoutMs, stage: "primary" }];
+  if (opts.fallbackEnabled && opts.fallbackModel !== target) {
+    models.push({ model: opts.fallbackModel, ms: opts.fallbackAttemptTimeoutMs, stage: "fallback" });
+  }
+  let failure = new Error("compaction time budget exhausted");
+  for (let i = 0; i < models.length; i++) {
+    signal.throwIfAborted();
+    const attempt = models[i];
+    const remaining = deadline - Date.now();
+    // Reserve budget for a second provider rather than consuming it all in
+    // the first attempt. Budgets cover response-body consumption as well.
+    const reserve = i === 0 && models.length > 1 ? Math.min(models[1].ms, Math.floor(remaining / 2)) : 0;
+    const recoveryReserve = opts.localFallbackEnabled ? 5 : 0;
+    const budget = Math.min(attempt.ms, remaining - reserve - recoveryReserve);
+    if (budget <= 0) continue;
+    const ctl = new AbortController();
+    const abort = () => ctl.abort(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => ctl.abort(new Error(`${attempt.stage} compaction timed out`)), budget);
+    try {
+      const item = await callCompaction(items, attempt.model, reqMeta, opts, ctl.signal);
+      if (i > 0) logWarn("fallback compaction succeeded");
+      return { item, model: attempt.model };
+    } catch (err) {
+      signal.throwIfAborted();
+      failure = err;
+      // No vendor response bodies or conversation content in logs.
+      logWarn(`${attempt.stage} compaction failed: ${err?.message || "request failed"}`);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
+  }
+  throw failure;
+}
+
+// The gateway hook must return within Magpie's hook budget. A provider fetch
+// runs only after routing chose it and may wait for the same bounded job.
+export function onRequest(body, ctx) {
+  return foldRequest(body, ctx, false);
+}
+
+export function prepareForProvider(body, ctx) {
+  return foldRequest(body, ctx, true);
+}
+
+async function foldRequest(body, ctx, blocking) {
   try {
-    const opts = { ...DEFAULTS, ...(ctx.options || {}) };
+    ctx.signal?.throwIfAborted();
+    const opts = validateOptions(ctx.options || {});
     if (!body || !Array.isArray(body.input) || typeof body.model !== "string") return undefined;
     const provider = body.model.split("/")[0];
     if (!opts.providers.includes(provider)) return undefined;
@@ -357,14 +429,18 @@ export async function onRequest(body, ctx) {
       : legacyKey;
     const keys = [...new Set([headKey, legacyKey, oneUserKey])];
     const headHash = hashItems(head);
-    const matches = (s) => s && s.compactionItem && !!toLiveItem(s.compactionItem) && s.frontierItems > 0 &&
+    const matches = (s) => s && (s.quality !== "local" || opts.localFallbackEnabled) &&
+      s.compactionItem && !!toLiveItem(s.compactionItem) && s.frontierItems > 0 &&
       (!s.headHash || s.headHash === headHash) &&
       headEnd + s.frontierItems <= input.length &&
       hashItems(input.slice(headEnd, headEnd + s.frontierItems)) === s.prefixHash;
 
     const state = loadState();
-    const sess = keys.map((key) => state.sessions[key]).filter(matches)
+    let sess = keys.map((key) => state.sessions[key]).filter(matches)
       .sort((a, b) => b.frontierItems - a.frontierItems)[0];
+    // The caller still supplies raw history. Recover from it after cooldown,
+    // never summarize a lossy excerpt and call that restored information.
+    if (sess?.quality === "local" && Date.now() - (sess.createdAt || sess.updatedAt || 0) >= opts.localRecoveryRetryMs) sess = null;
 
     // Reuse only a saved item whose folded prefix matches item for item
     // and whose decoded summary is valid (not a Magpie local fallback).
@@ -401,7 +477,9 @@ export async function onRequest(body, ctx) {
 
     // Never reuse a job for a different history branch just because the
     // opening messages/session match. Appending to its snapshot is safe.
-    let pending = [...inflight.values()].find((entry) => keys.includes(entry.headKey) &&
+    const policyHash = hashItems([opts.compactModel, opts.fallbackEnabled, opts.fallbackModel,
+      opts.localFallbackEnabled, opts.primaryAttemptTimeoutMs, opts.fallbackAttemptTimeoutMs, opts.compactTimeoutMs]);
+    let pending = [...inflight.values()].find((entry) => entry.policyHash === policyHash && keys.includes(entry.headKey) &&
       entry.cut <= input.length && hashItems(input.slice(0, entry.cut)) === entry.snapshotHash);
     if (!pending) {
       // Back off after a recent non-timeout failure so retries do not spam
@@ -446,8 +524,11 @@ export async function onRequest(body, ctx) {
       let timedOut = false;
       const expiry = setTimeout(() => {
         timedOut = true;
-        controller.abort(new Error("compaction timed out"));
+        const error = new Error("compaction timed out");
+        error.jobDeadline = true;
+        controller.abort(error);
       }, timeoutMs);
+      const deadline = Date.now() + timeoutMs;
       const snapshotHash = hashItems(snapshot.slice(0, cut));
       const jobKey = headKey + ":" + snapshotHash;
       const targetModel = opts.compactModel || body.model;
@@ -460,6 +541,9 @@ export async function onRequest(body, ctx) {
           }
           let pos = 0;
           let slices = 0;
+          let quality = sess?.quality || "model";
+          let generatedBy = sess?.generatedBy || "";
+          let reason = sess?.reason || "";
           while (pos < toFold.length) {
             if (++slices > 32) {
               throw new Error("compaction exceeded max slice count");
@@ -479,17 +563,28 @@ export async function onRequest(body, ctx) {
             if (chosen < 0) {
               throw new Error("no clean cut available for compaction slice");
             }
-            item = await callCompaction(
-              [...head, ...keptSys, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, chosen)],
-              targetModel,
-              reqMeta,
-              opts,
-              controller.signal,
-            );
+            try {
+              const result = await compactWithFallback(
+                [...head, ...keptSys, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, chosen)],
+                targetModel, reqMeta, opts, controller.signal, deadline,
+              );
+              item = result.item;
+              generatedBy = result.model;
+            } catch (err) {
+              if (!opts.localFallbackEnabled || (controller.signal.aborted && !controller.signal.reason?.jobDeadline)) throw err;
+              // Cover every remaining old item at once, preserving successful
+              // earlier slices as a carry. No additional gateway request.
+              item = localRecovery([...head, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos)]);
+              quality = "local";
+              generatedBy = "";
+              reason = timedOut ? "task_timeout" : "model_attempts_failed";
+              chosen = toFold.length;
+              logWarn("using local recovery; intermediate progress may be missing");
+            }
             pos = chosen;
           }
           if (!item || pos < toFold.length) return null;
-          controller.signal.throwIfAborted();
+          if (!(quality === "local" && controller.signal.reason?.jobDeadline)) controller.signal.throwIfAborted();
 
           const newFrontier = priorFolded + foldRaw.length;
           const st = loadState();
@@ -498,7 +593,11 @@ export async function onRequest(body, ctx) {
             return matches(current) ? current.compactionItem : null;
           }
           st.sessions[headKey] = {
-            v: 2,
+            v: 3,
+            quality,
+            generatedBy,
+            reason,
+            createdAt: Date.now(),
             compactionItem: item,
             keptSys,
             frontierItems: newFrontier,
@@ -518,7 +617,7 @@ export async function onRequest(body, ctx) {
           return null;
         }
       })();
-      pending = { headKey, cut, snapshotHash, promise };
+      pending = { headKey, cut, snapshotHash, policyHash, promise, controller, background: !blocking, waiters: 0 };
       inflight.set(jobKey, pending);
       const done = () => {
         clearTimeout(expiry);
@@ -527,16 +626,31 @@ export async function onRequest(body, ctx) {
       promise.then(done, done);
     }
 
+    // A regular hook owns a background job even after its request returns.
+    // Provider-only jobs can be cancelled once their last waiting caller left.
+    if (!blocking) pending.background = true;
+
     // A previous fold keeps serving while the new one brews.
     if (priorLive && !nearCap) return out({ ...body, input: effective });
     if (!nearCap) return undefined;
 
-    // About to hit the cap: wait for the fold, within the hook
-    // budget, and splice it into this request if it lands in time.
+    // A provider fetch waits for job completion (including its own timeout),
+    // while a gateway hook only waits within the foreground hook budget.
     const hookBudget = Number.isInteger(opts.gatewayTimeoutMs)
       ? Math.max(100, Math.min(30000, opts.gatewayTimeoutMs)) : 1000;
-    const landed = await waitForJob(pending.promise,
-      Math.min(NEAR_CAP_WAIT_MS, Math.max(0, hookBudget - 200)), ctx.signal);
+    let landed;
+    pending.waiters++;
+    try {
+      landed = blocking
+        ? await (ctx.signal ? abortable(pending.promise, ctx.signal) : pending.promise)
+        : await waitForJob(pending.promise,
+          Math.min(NEAR_CAP_WAIT_MS, Math.max(0, hookBudget - 200)), ctx.signal);
+    } finally {
+      pending.waiters--;
+      if (blocking && ctx.signal?.aborted && !pending.background && pending.waiters === 0) {
+        pending.controller.abort(ctx.signal.reason);
+      }
+    }
     if (!landed) {
       ctx.report?.("unavailable");
       return priorLive ? out({ ...body, input: effective }) : undefined;
@@ -554,6 +668,7 @@ export async function onRequest(body, ctx) {
     }
     return priorLive ? out({ ...body, input: effective }) : undefined;
   } catch (err) {
+    if (blocking) throw err;
     logWarn(`onRequest error: ${err?.message || "unknown error"}`);
     return undefined; // The synchronous middleware still checks the final body.
   }
