@@ -1,0 +1,220 @@
+html, body {
+  background: transparent;
+  margin: 0;
+  padding: 0;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  font: 12.5px/1.45 var(--magpie-font, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+  color: var(--magpie-fg);
+}
+.tg-wrap {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tg-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--magpie-line);
+}
+.tg-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tg-picker-row label {
+  font-size: 12px;
+  color: var(--magpie-muted);
+  white-space: nowrap;
+}
+.tg-picker-row select {
+  flex: 1 1 180px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--magpie-line);
+  background: var(--magpie-card);
+  color: var(--magpie-fg);
+  font: inherit;
+}
+.tg-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tg-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--magpie-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--magpie-accent) 12%, transparent);
+  color: var(--magpie-accent);
+  cursor: pointer;
+}
+.tg-chip.active {
+  background: var(--magpie-accent);
+  color: #fff;
+  border-color: var(--magpie-accent);
+}
+.tg-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tg-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tg-badge {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--magpie-line) 70%, transparent);
+  color: var(--magpie-muted);
+}
+.tg-badge.on {
+  background: color-mix(in srgb, var(--magpie-accent) 18%, transparent);
+  color: var(--magpie-accent);
+}
+.tg-muted {
+  margin: 3px 0 0;
+  color: var(--magpie-muted);
+  font-size: 12px;
+}
+.tg-hint {
+  margin: 6px 0 0;
+  color: var(--magpie-muted);
+  font-size: 11.5px;
+}
+.tg-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.tg-switch {
+  position: relative;
+  display: inline-block;
+  width: 36px;
+  height: 20px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.tg-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.tg-slider {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  border-radius: 999px;
+  background: var(--magpie-line);
+  transition: background 0.15s ease;
+}
+.tg-slider::before {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  left: 3px;
+  top: 3px;
+  border-radius: 50%;
+  background: var(--magpie-card, #fff);
+  transition: transform 0.15s ease;
+}
+.tg-switch input:checked + .tg-slider {
+  background: var(--magpie-accent);
+}
+.tg-switch input:checked + .tg-slider::before {
+  transform: translateX(16px);
+}
+.tg-body.disabled {
+  opacity: 0.55;
+}
+.tg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+.tg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.tg-span2 {
+  grid-column: span 2;
+}
+.tg-field label {
+  font-size: 11.5px;
+  color: var(--magpie-muted);
+}
+.tg-field input,
+.tg-field select {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--magpie-line);
+  background: var(--magpie-card);
+  color: var(--magpie-fg);
+  font: inherit;
+}
+.tg-adv {
+  margin-top: 8px;
+  border-top: 1px solid var(--magpie-line);
+  padding-top: 8px;
+}
+.tg-adv summary {
+  cursor: pointer;
+  color: var(--magpie-muted);
+  font-size: 12px;
+  user-select: none;
+}
+.tg-adv-grid {
+  margin-top: 8px;
+}
+.tg-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--magpie-line);
+  padding-top: 8px;
+}
+.tg-actions {
+  display: flex;
+  gap: 8px;
+}
+.tg-btn {
+  padding: 5px 12px;
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--magpie-line);
+}
+.tg-btn-ghost {
+  background: transparent;
+  color: var(--magpie-muted);
+}
+.tg-btn-primary {
+  background: var(--magpie-accent);
+  color: #fff;
+  border-color: transparent;
+}
+.tg-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+#tg-status.error {
+  color: #e5484d;
+}

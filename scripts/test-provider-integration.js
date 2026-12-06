@@ -8,8 +8,8 @@ import { join, resolve } from "node:path";
 const root = mkdtempSync(join(tmpdir(), "turn-guard-magpie-"));
 const pluginPath = join(root, "plugin");
 mkdirSync(pluginPath);
-for (const file of ["package.json", "turn-guard.provider.mjs", "turn-guard.hooks.js", "turn-guard.shared.js", "turn-guard.gateway.js"]) {
-  cpSync(resolve(import.meta.dir, "..", file), join(pluginPath, file));
+for (const file of ["package.json", "turn-guard.entry.cjs", "turn-guard.provider.mjs", "turn-guard.hooks.js", "turn-guard.shared.js", "turn-guard.gateway.js", "panel"]) {
+  cpSync(resolve(import.meta.dir, "..", file), join(pluginPath, file), { recursive: true });
 }
 const calls = { casa: [], summary: [], xingchi: [] };
 let casaDown = false;

@@ -1,10 +1,14 @@
-// Pure helpers shared by Bun's asynchronous hook and Magpie's synchronous JS runtime.
+// Pure helpers shared by Bun's asynchronous hook, dynamic providers, and Magpie's synchronous JS runtime.
+export const GUARDED_PREFIX = "guarded-";
+
 export const DEFAULTS = {
   providers: ["xingchi"],
   userThreshold: 18,
   turnThreshold: 90,
   userCap: 20,
   turnCap: 100,
+  bodyBytesThreshold: 0,
+  bodyBytesCap: 0,
   keepRecentUsers: 3,
   keepRecentTurns: 20,
   compactModel: "",
@@ -20,37 +24,168 @@ export const DEFAULTS = {
   gatewayUrl: "http://127.0.0.1:3425/v1",
 };
 
-export function validateOptions(options = {}) {
-  const opts = { ...DEFAULTS, ...options };
-  for (const key of ["compactModel", "fallbackModel"]) {
-    const value = opts[key];
-    if (typeof value !== "string" || (value && (!/^[^/\s]+\/[^\s]+$/.test(value) ||
-        ["guarded-xingchi", "group", "auto"].includes(value.split("/")[0])))) {
-      throw new Error(`${key} must name a direct provider/model, not a routing group or guarded-xingchi`);
+export const TARGET_OVERRIDE_KEYS = [
+  "userThreshold",
+  "turnThreshold",
+  "userCap",
+  "turnCap",
+  "bodyBytesThreshold",
+  "bodyBytesCap",
+  "keepRecentUsers",
+  "keepRecentTurns",
+  "compactModel",
+  "compactReasoningEffort",
+  "compactTimeoutMs",
+  "primaryAttemptTimeoutMs",
+  "fallbackAttemptTimeoutMs",
+  "fallbackEnabled",
+  "fallbackModel",
+  "localFallbackEnabled",
+  "localRecoveryRetryMs",
+  "retryCooldownMs",
+  "models",
+];
+
+export function isGuardedProviderId(id) {
+  return typeof id === "string" && id.startsWith(GUARDED_PREFIX) && id.length > GUARDED_PREFIX.length;
+}
+
+export function guardedProviderId(targetId) {
+  return `${GUARDED_PREFIX}${targetId}`;
+}
+
+export function targetIdFromGuarded(id) {
+  return isGuardedProviderId(id) ? id.slice(GUARDED_PREFIX.length) : "";
+}
+
+export function isValidTargetId(id) {
+  return typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id) &&
+    !id.includes("..") && !isGuardedProviderId(id) && !["group", "auto", "magpie"].includes(id);
+}
+
+export function enabledTargets(options = {}) {
+  const targets = options?.targets;
+  if (targets && typeof targets === "object" && !Array.isArray(targets)) {
+    const out = [];
+    for (const [id, cfg] of Object.entries(targets)) {
+      if (isValidTargetId(id) && cfg && typeof cfg === "object" && cfg.enabled === true) {
+        out.push(id);
+      }
     }
+    return out.sort();
   }
+  const providers = Array.isArray(options?.providers) ? options.providers : DEFAULTS.providers;
+  return [...new Set(providers.filter(isValidTargetId))].sort();
+}
+
+export function directHookProviders(options = {}) {
+  const base = Array.isArray(options?.providers) ? options.providers.filter((p) => typeof p === "string" && p) : DEFAULTS.providers;
+  const targets = options?.targets;
+  if (targets && typeof targets === "object" && !Array.isArray(targets)) {
+    const fromTargets = Object.entries(targets)
+      .filter(([id, cfg]) => isValidTargetId(id) && cfg && typeof cfg === "object" && cfg.enabled === true)
+      .map(([id]) => id);
+    return [...new Set([...base, ...fromTargets])];
+  }
+  return [...new Set(base)];
+}
+
+function validateModelRef(key, value) {
+  if (typeof value !== "string") {
+    throw new Error(`${key} must name a direct provider/model, not a routing group or guarded provider`);
+  }
+  if (!value) return;
+  if (!/^[^/\s]+\/[^\s]+$/.test(value)) {
+    throw new Error(`${key} must name a direct provider/model, not a routing group or guarded provider`);
+  }
+  const prefix = value.split("/")[0];
+  if (["group", "auto"].includes(prefix) || isGuardedProviderId(prefix)) {
+    throw new Error(`${key} must name a direct provider/model, not a routing group or guarded provider`);
+  }
+}
+
+export function validateOptions(options = {}, context = {}) {
+  const opts = { ...DEFAULTS, ...options };
+  validateModelRef("compactModel", opts.compactModel);
+  validateModelRef("fallbackModel", opts.fallbackModel);
   for (const key of ["fallbackEnabled", "localFallbackEnabled"]) {
     if (typeof opts[key] !== "boolean") throw new Error(`${key} must be a boolean`);
   }
   if (opts.fallbackEnabled && !opts.fallbackModel) throw new Error("启用备用模型前请选择模型");
-  if (opts.fallbackEnabled && opts.fallbackModel === (opts.compactModel || "xingchi/gpt-6.1-sol")) {
+  const effectivePrimary = opts.compactModel || context.defaultModel || "xingchi/gpt-6.1-sol";
+  if (opts.fallbackEnabled && opts.fallbackModel === effectivePrimary) {
     throw new Error("主模型与备用模型不能相同");
   }
-  if (![opts.userCap, opts.turnCap, opts.userThreshold, opts.turnThreshold, opts.keepRecentUsers,
-    opts.keepRecentTurns, opts.compactTimeoutMs, opts.primaryAttemptTimeoutMs,
-    opts.fallbackAttemptTimeoutMs, opts.localRecoveryRetryMs].every((n) => Number.isInteger(n) && n > 0) ||
-    opts.userCap < 4 || opts.turnCap < 6 || opts.userThreshold >= opts.userCap || opts.turnThreshold >= opts.turnCap ||
-    opts.keepRecentUsers >= opts.userCap - 2 || opts.keepRecentTurns >= opts.turnCap - 1 ||
-    !Number.isFinite(opts.retryCooldownMs) || opts.retryCooldownMs < 0) {
+
+  const positiveInts = [
+    opts.keepRecentUsers,
+    opts.keepRecentTurns,
+    opts.compactTimeoutMs,
+    opts.primaryAttemptTimeoutMs,
+    opts.fallbackAttemptTimeoutMs,
+    opts.localRecoveryRetryMs,
+  ];
+  const nonNegInts = [
+    opts.userCap,
+    opts.userThreshold,
+    opts.turnCap,
+    opts.turnThreshold,
+    opts.bodyBytesCap,
+    opts.bodyBytesThreshold,
+  ];
+  if (!positiveInts.every((n) => Number.isInteger(n) && n > 0) ||
+      !nonNegInts.every((n) => Number.isInteger(n) && n >= 0) ||
+      !Number.isFinite(opts.retryCooldownMs) || opts.retryCooldownMs < 0) {
+    throw new Error("turn-guard limits must be valid integers with thresholds and retained history below the caps");
+  }
+
+  const userActive = opts.userCap > 0 || opts.userThreshold > 0;
+  const turnActive = opts.turnCap > 0 || opts.turnThreshold > 0;
+  const bytesActive = opts.bodyBytesCap > 0 || opts.bodyBytesThreshold > 0;
+  if (!userActive && !turnActive && !bytesActive) {
+    throw new Error("turn-guard limits must enable at least one cap (user, turn, or body bytes)");
+  }
+  if (userActive && (opts.userCap < 4 || opts.userThreshold <= 0 || opts.userThreshold >= opts.userCap || opts.keepRecentUsers >= opts.userCap - 2)) {
     throw new Error("turn-guard limits must be positive integers with thresholds and retained history below the caps");
   }
-  if (!Array.isArray(opts.providers) || opts.providers.some((p) => typeof p !== "string" || !p)) throw new Error("providers must be a list of provider ids");
+  if (turnActive && (opts.turnCap < 6 || opts.turnThreshold <= 0 || opts.turnThreshold >= opts.turnCap || opts.keepRecentTurns >= opts.turnCap - 1)) {
+    throw new Error("turn-guard limits must be positive integers with thresholds and retained history below the caps");
+  }
+  if (bytesActive && (opts.bodyBytesCap < 16384 || opts.bodyBytesThreshold <= 0 || opts.bodyBytesThreshold >= opts.bodyBytesCap)) {
+    throw new Error("turn-guard limits: bodyBytesCap must be at least 16384 bytes and above bodyBytesThreshold");
+  }
+
+  if (!Array.isArray(opts.providers) || opts.providers.some((p) => typeof p !== "string" || !p)) {
+    throw new Error("providers must be a list of provider ids");
+  }
+  if (opts.targets !== undefined) {
+    if (!opts.targets || typeof opts.targets !== "object" || Array.isArray(opts.targets)) {
+      throw new Error("targets must be an object keyed by provider id");
+    }
+  }
   const url = new URL(opts.gatewayUrl);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error("gatewayUrl must be an HTTP(S) base URL without credentials, query or fragment");
   }
   opts.gatewayUrl = url.href.replace(/\/$/, "");
   return opts;
+}
+
+export function resolveTargetOptions(options = {}, targetId = "", modelName = "") {
+  const rawTargets = options?.targets;
+  const targetCfg = targetId && rawTargets && typeof rawTargets === "object" && !Array.isArray(rawTargets)
+    ? rawTargets[targetId]
+    : null;
+  const merged = { ...DEFAULTS, ...options };
+  if (targetCfg && typeof targetCfg === "object" && !Array.isArray(targetCfg)) {
+    for (const key of TARGET_OVERRIDE_KEYS) {
+      if (targetCfg[key] !== undefined && targetCfg[key] !== null) {
+        merged[key] = targetCfg[key];
+      }
+    }
+  }
+  const defaultModel = targetId && modelName ? `${targetId}/${modelName}` : (targetId ? `${targetId}/gpt-6.1-sol` : "xingchi/gpt-6.1-sol");
+  return validateOptions(merged, { defaultModel });
 }
 
 export function isUserMsg(item) {
@@ -113,9 +248,44 @@ export function countStats(items, start = 0) {
   return { users, turns };
 }
 
-export function atCap(input, opts) {
+function utf8Bytes(str) {
+  if (typeof Buffer !== "undefined") return Buffer.byteLength(str, "utf8");
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+export function bodyBytes(input, body = null) {
+  const payload = body && typeof body === "object" ? { ...body, input } : { input };
+  return utf8Bytes(JSON.stringify(payload));
+}
+
+export function atCap(input, opts, body = null) {
   const stats = countStats(input);
   // Magpie replaces a trigger with one more user message (the compact prompt).
   const users = stats.users + (input.some(isTrigger) ? 1 : 0);
-  return users >= opts.userCap || stats.turns >= opts.turnCap;
+  if (opts.userCap > 0 && users >= opts.userCap) return true;
+  if (opts.turnCap > 0 && stats.turns >= opts.turnCap) return true;
+  if (opts.bodyBytesCap > 0 && bodyBytes(input, body) >= opts.bodyBytesCap) return true;
+  return false;
+}
+
+export function belowThresholds(input, stats, opts, body = null) {
+  if (opts.userThreshold > 0 && stats.users >= opts.userThreshold) return false;
+  if (opts.turnThreshold > 0 && stats.turns >= opts.turnThreshold) return false;
+  if (opts.bodyBytesThreshold > 0 && bodyBytes(input, body) >= opts.bodyBytesThreshold) return false;
+  return true;
+}
+
+export function isNearCap(input, stats, opts, body = null) {
+  if (opts.userCap > 0 && stats.users >= opts.userCap - 1) return true;
+  if (opts.turnCap > 0 && stats.turns >= opts.turnCap - 3) return true;
+  if (opts.bodyBytesCap > 0 && bodyBytes(input, body) >= Math.floor(opts.bodyBytesCap * 0.92)) return true;
+  return false;
 }

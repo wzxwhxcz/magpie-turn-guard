@@ -11,7 +11,7 @@ const scenarios = [
   "cached-summary", "restart-cache", "branch-cache", "summary-failure", "summary-timeout",
   "cancel-summary", "cancel-shared-summary", "cancel-inference", "invalid-requests", "recursive-summary",
   "missing-credential", "missing-upstream", "provider-options", "group-bypass", "fallback-success", "local-recovery",
-  "local-timeout-recovery", "local-cache-retry",
+  "local-timeout-recovery", "local-cache-retry", "multi-target-byte-cap", "dynamic-entry-exports",
 ];
 const scenario = process.argv[2];
 if (!scenario) {
@@ -52,11 +52,11 @@ if (!scenario) {
   }));
   const pluginDir = join(root, "plugin");
   mkdirSync(pluginDir);
-  for (const name of ["turn-guard.provider.mjs", "turn-guard.hooks.js", "turn-guard.shared.js", "turn-guard.gateway.js"]) {
+  for (const name of ["turn-guard.entry.cjs", "turn-guard.provider.mjs", "turn-guard.hooks.js", "turn-guard.shared.js", "turn-guard.gateway.js"]) {
     copyFileSync(resolve(import.meta.dir, "..", name), join(pluginDir, name));
   }
   const entry = pathToFileURL(join(pluginDir, "turn-guard.provider.mjs")).href;
-  const { default: plugin } = await import(entry);
+  const { default: plugin, createGuardedProvider } = await import(entry);
   const { countStats, atCap, DEFAULTS } = await import(pathToFileURL(join(pluginDir, "turn-guard.shared.js")).href);
   const { onRequest: hook } = await import(pathToFileURL(join(pluginDir, "turn-guard.hooks.js")).href);
   const { onRequest: guard } = await import(pathToFileURL(join(pluginDir, "turn-guard.gateway.js")).href);
@@ -321,6 +321,90 @@ if (!scenario) {
       assert.equal(rejected, false, "the outer casa/group attempt must not be compacted or rejected");
     }
     assert.equal(inferences.length + summaries.length, 0);
+  } else if (scenario === "multi-target-byte-cap") {
+    mkdirSync(join(root, ".config", "magpie", "icons"), { recursive: true });
+    writeFileSync(join(root, ".config", "magpie", "icons", "freegg.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    writeFileSync(join(root, ".config", "magpie", "providers.json"), JSON.stringify({
+      providers: [
+        { id: "xingchi", responses: "https://upstream.fixture.test/v1", key: "fixture-xingchi-key", models: ["gpt-6.1-sol"] },
+        { id: "freegg", name: "FreeGG", icon: "file:freegg.svg", responses: "https://freegg.fixture.test/v1", key: "fixture-freegg-key", headers: { "X-Custom": "yes" } },
+      ],
+    }));
+    const freeggInferences = [];
+    const freeggSummaries = [];
+    globalThis.fetch = async (url, init) => {
+      const headers = new Headers(init?.headers);
+      if (String(url) === "https://freegg.fixture.test/v1/models") {
+        assert.equal(headers.get("authorization"), "Bearer fixture-freegg-key");
+        return Response.json({ data: [{ id: "gpt-6.1-sol" }, { id: "gpt-6.2-sol" }] });
+      }
+      const body = JSON.parse(init.body);
+      if (body.input.some((it) => it.type === "compaction_trigger")) {
+        assert.equal(url, "http://127.0.0.1:3425/v1/responses");
+        freeggSummaries.push(body);
+        return summary("compact byte-capped freegg history");
+      }
+      assert.equal(url, "https://freegg.fixture.test/v1/responses");
+      assert.equal(headers.get("authorization"), "Bearer fixture-freegg-key");
+      assert.equal(headers.get("x-custom"), "yes");
+      assert.equal(body.model, "gpt-6.2-sol");
+      assert(Buffer.byteLength(init.body, "utf8") < 24000, "folded payload must stay below freegg byte cap");
+      freeggInferences.push(body);
+      return upstream();
+    };
+    const opts = {
+      compactTimeoutMs: 1000,
+      targets: {
+        freegg: {
+          enabled: true,
+          userThreshold: 0,
+          userCap: 0,
+          turnThreshold: 0,
+          turnCap: 0,
+          bodyBytesThreshold: 18000,
+          bodyBytesCap: 24000,
+          keepRecentUsers: 1,
+          keepRecentTurns: 2,
+          compactModel: "workbuddy/deepseek-v4.1-flash",
+        },
+      },
+    };
+    const hooks = await createGuardedProvider("freegg", {}, opts);
+    assert(hooks.auth.icon?.startsWith("data:image/svg+xml;base64,"), "guarded provider must inherit upstream file icon");
+    const discovered = await hooks.models({ models: {} }, {});
+    assert(discovered["gpt-6.2-sol"], "dynamic models hook must discover upstream /models when providers.json omits models");
+    const fetcher = (await hooks.auth.loader()).fetch;
+    const fatTool = (i) => [
+      { type: "function_call", name: "dump", call_id: `fat_${i}`, arguments: "{}" },
+      { type: "function_call_output", call_id: `fat_${i}`, output: "X".repeat(6000) },
+    ];
+    const fatReq = { model: "guarded-freegg/gpt-6.2-sol", stream: true, input: [user("big payload"), ...fatTool(0), ...fatTool(1), ...fatTool(2), ...fatTool(3), ...fatTool(4)] };
+    const res = await fetcher("turn-guard://freegg/v1/responses", {
+      method: "POST", headers: { "x-turn-guard-session": "freegg-sess" }, body: JSON.stringify(fatReq),
+    });
+    assert.equal(res.status, 200);
+    assert(freeggSummaries.length >= 1, "byte-cap threshold must trigger compaction even with 1 user and 5 turns");
+    assert.equal(freeggInferences.length, 1);
+  } else if (scenario === "dynamic-entry-exports") {
+    writeFileSync(join(root, ".config", "magpie", "plugins.json"), JSON.stringify({
+      plugins: [{
+        spec: pluginDir,
+        options: {
+          targets: {
+            xingchi: { enabled: true },
+            freegg: { enabled: true },
+            casa: { enabled: false },
+          },
+        },
+      }],
+    }));
+    const mod = await import(pathToFileURL(join(pluginDir, "turn-guard.entry.cjs")).href);
+    const exported = Object.entries(mod).filter(([k, v]) => k !== "default" && typeof v === "function").map(([k]) => k).sort();
+    assert.deepEqual(exported, ["guard_freegg", "guard_xingchi"]);
+    const pFreegg = await mod.guard_freegg({}, {});
+    const pXingchi = await mod.guard_xingchi({}, {});
+    assert.equal(pFreegg.auth.provider, "guarded-freegg");
+    assert.equal(pXingchi.auth.provider, "guarded-xingchi");
   }
   console.log(`PASS provider/${scenario} (${summaries.length} summaries, ${inferences.length} inferences)`);
 }

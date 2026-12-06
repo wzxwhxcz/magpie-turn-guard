@@ -1,10 +1,52 @@
 {
-  "description": "Magpie history guard with direct-request hooks and a provider that compacts only when routing selects Xingchi.",
-  "main": "./turn-guard.provider.mjs",
+  "description": "Generic Magpie history guard: embedded per-provider auto-compaction settings and dynamic direct-upstream guarded-<id> providers.",
+  "main": "./turn-guard.entry.cjs",
   "magpie": {
     "hooks": "turn-guard.hooks.js",
     "middleware": "turn-guard.gateway.js",
     "name": "turn-guard",
+    "permissions": [
+      "providers:list"
+    ],
+    "page": {
+      "title": "Turn Guard · Auto Compaction",
+      "titles": {
+        "zh": "Turn Guard · 自动压缩保护",
+        "zh-TW": "Turn Guard · 自動壓縮保護"
+      },
+      "file": "panel/provider.html"
+    },
+    "actions": [
+      {
+        "id": "configure-provider",
+        "menu": "provider",
+        "title": "Configure Turn Guard",
+        "titles": {
+          "zh": "配置 Turn Guard 自动压缩",
+          "zh-TW": "設定 Turn Guard 自動壓縮"
+        }
+      }
+    ],
+    "panels": [
+      {
+        "slot": "provider",
+        "title": "Turn Guard · Auto Compaction",
+        "titles": {
+          "zh": "Turn Guard · 自动压缩保护",
+          "zh-TW": "Turn Guard · 自動壓縮保護"
+        },
+        "file": "panel/provider.html"
+      },
+      {
+        "slot": "settings",
+        "title": "Turn Guard · Auto Compaction",
+        "titles": {
+          "zh": "Turn Guard · 自动压缩保护",
+          "zh-TW": "Turn Guard · 自動壓縮保護"
+        },
+        "file": "panel/provider.html"
+      }
+    ],
     "options": {
       "compactModel": "",
       "compactReasoningEffort": "low",
@@ -17,16 +59,23 @@
       "localRecoveryRetryMs": 60000,
       "gatewayTimeoutMs": 30000,
       "gatewayUrl": "http://127.0.0.1:3425/v1",
-      "keepRecentTurns": 20,
       "keepRecentUsers": 3,
+      "keepRecentTurns": 20,
       "providers": [
         "xingchi"
       ],
       "retryCooldownMs": 15000,
+      "userCap": 20,
+      "userThreshold": 18,
       "turnCap": 100,
       "turnThreshold": 90,
-      "userCap": 20,
-      "userThreshold": 18
+      "bodyBytesThreshold": 0,
+      "bodyBytesCap": 0,
+      "targets": {
+        "xingchi": {
+          "enabled": true
+        }
+      }
     }
   },
   "license": "MIT",
@@ -37,5 +86,5 @@
     "test:integration": "bun scripts/test-provider-integration.js",
     "test:catalog": "bun scripts/test-provider-catalog.js"
   },
-  "version": "2.6.1"
+  "version": "3.0.0"
 }

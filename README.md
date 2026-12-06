@@ -1,10 +1,12 @@
 # magpie-turn-guard
 
 A [magpie](https://github.com/yetone/magpie) gateway plugin that folds long
-Codex histories before they hit a provider's message/turn caps. It combines an
-asynchronous summary hook with a synchronous check before provider routing,
-and a `guarded-xingchi/gpt-6.1-sol` provider for protection **only after a
-routing group selects Xingchi**. No Magpie source changes are required.
+Codex histories before they hit a provider's message, turn, or payload-size
+caps. It combines an asynchronous summary hook, a synchronous final cap check,
+embedded per-provider configuration panels (no local port), and dynamic
+`guarded-<id>` direct-upstream providers so compaction runs **only when a
+routing group selects a protected relay**. No Magpie source changes are
+required.
 
 This hook folds history **inside the gateway**. It does not start the Codex
 client's native compaction lifecycle, update its local history, or produce its
@@ -104,13 +106,16 @@ magpie plugin add /path/to/magpie-turn-guard
 magpie plugin options /path/to/magpie-turn-guard '{"gatewayTimeoutMs":30000,"userThreshold":18,"turnThreshold":90}'
 ```
 
-Configure all thresholds, primary/backup summary models, timeouts, and local
-recovery directly via Magpie's plugin options JSON (in `plugins.json` or
-Magpie's Settings → Plugins JSON editor). There is no separate settings page
-or local loopback server/port. Fallback is disabled by default; set
-`fallbackEnabled: true` and a direct `fallbackModel` to enable a backup
-summary model, and enable `localFallbackEnabled: true` separately if you want
-lossy local recovery as the final degraded path.
+Configure global defaults or per-provider overrides (`options.targets.<id>`)
+either in Magpie's UI (**Turn Guard · 自动压缩保护** sidebar page, the
+**Configure Turn Guard** row action on any provider, Settings → Plugins panel,
+or inside each `guarded-<id>` provider's editor) or directly via `plugins.json`.
+All UI panels are pure static HTML using Magpie's built-in `_magpie/bridge.js`
+and `providers:list` permission — **no local HTTP server or port is opened**.
+Fallback is disabled by default; set `fallbackEnabled: true` and a direct
+`fallbackModel` to enable a backup summary model, and enable
+`localFallbackEnabled: true` separately if you want lossy local recovery as
+the final degraded path.
 
 The gateway bearer token is read at runtime from `~/.codex/config.toml`
 (`[model_providers.magpie] experimental_bearer_token`); no secret is stored
@@ -119,13 +124,16 @@ in the plugin. Fold state is kept outside the plugin directory in
 or temp dir) so state writes never trigger Magpie's path-plugin hot-reload
 watcher (`pathstamp.go`) and kill in-flight background folds.
 
-## Compact only when a group falls back to Xingchi
+## Compact only when a group selects a protected relay (`guarded-<id>`)
 
-The global hook sees `group/<id>` before Magpie picks a member. Keep
-`providers: ["xingchi"]`: do **not** add `group` to that allowlist. Instead,
-put this package's provider in the group where the original Xingchi member
-was. Casa then receives the original history and starts no turn-guard
-compaction. Only a try on the guarded member runs the guard.
+The global hook sees `group/<id>` before Magpie picks a member. Do **not** add
+`group` to `providers`. Instead, enable Turn Guard for any relay provider `<id>`
+(such as `xingchi`, `omniai`, or `freegg`) in `options.targets.<id>` or via the
+Turn Guard UI panel. The single plugin dynamically exports an independent
+`guarded-<id>` provider for every enabled target, inheriting its upstream
+endpoint, API key, custom `headers`, icon, and Magpie-cached model catalog and
+display names. Unprotected members (such as Casa) receive the original history
+and never run turn-guard compaction.
 
 ```sh
 magpie plugin add /path/to/magpie-turn-guard
@@ -147,17 +155,18 @@ The group label follows the model's display capitalization. Its routing ID
 stays lowercase (for example, `group/gpt-6.2-astra`), and provider/model IDs
 remain exactly as Magpie lists them.
 
-Enabling the local provider uses Magpie's keyless API sign-in method and
-also works with account discovery disabled. It saves a
-non-secret activation marker, not a Xingchi credential. For main inference,
-`guarded-xingchi` reads the `xingchi` entry from Magpie's
+Enabling each `guarded-<id>` provider uses Magpie's keyless API sign-in method
+and also works with account discovery disabled. It saves a non-secret
+activation marker, not an upstream credential. For main inference,
+`guarded-<id>` reads the matching `<id>` entry from Magpie's
 `~/.config/magpie/providers.json` at runtime (reusing its upstream `responses`
-URL, API key, and custom `headers` such as `Originator` / `User-Agent`) and
-connects **directly to Xingchi's upstream endpoint** with the bare model ID
-(`gpt-6.1-sol`). Compaction side requests still go through Magpie's gateway
-using the bearer token from `~/.codex/config.toml` so any configured direct
-primary/fallback provider can generate sealed summaries. There is no separate
-server or daemon to run.
+URL, API key, custom `headers`, and `icon`) and resolves model display names
+from Magpie's own model cache (`~/.cache/magpie/models/<id>.json` and
+`~/.cache/magpie/models.json`). Requests connect **directly to the relay's
+upstream endpoint** with the bare model ID. Compaction side requests still go
+through Magpie's gateway using the bearer token from `~/.codex/config.toml` so
+any configured direct primary/fallback provider can generate sealed summaries.
+There is no separate server or daemon to run.
 
 The guarded provider declares the Responses API; Magpie translates supported
 client APIs into it. It uses the same validated, incremental cache and sliced
@@ -218,8 +227,11 @@ Set via magpie plugin options (JSON):
 | `providers` | `["xingchi"]` | Model-name prefixes the guard applies to |
 | `userThreshold` | `18` | Start a background fold at this many user messages |
 | `turnThreshold` | `90` | Start a background fold at this many model turns |
-| `userCap` | `20` | Provider hard cap on user messages |
-| `turnCap` | `100` | Provider hard cap on model turns |
+| `userCap` | `20` | Provider hard cap on user messages (`0` = disabled) |
+| `turnCap` | `100` | Provider hard cap on model turns (`0` = disabled) |
+| `bodyBytesThreshold` | `0` | Start a background fold when request JSON body reaches this many bytes (`0` = disabled) |
+| `bodyBytesCap` | `0` | Hard cap on request JSON body bytes (`0` = disabled; useful for relays that return HTTP 413 on large payloads) |
+| `targets` | `{ "xingchi": { "enabled": true } }` | Per-provider protection entries; each enabled `<id>` dynamically exports `guarded-<id>` and can override any threshold, cap, model list, summary model, or timeout |
 | `keepRecentUsers` | `3` | User turns kept verbatim in the tail |
 | `keepRecentTurns` | `20` | Model turns kept verbatim in the tail |
 | `compactModel` | `""` | Model for the compaction side request; empty = the request's own model |
@@ -270,12 +282,13 @@ check runs the real installed Magpie host with account discovery off, enables
 the keyless provider, and verifies its model can be used in a group without
 making any inference request.
 
-Validation on 2026-12-05: all 19 legacy compaction scenarios, 23 direct-upstream
-provider regression scenarios, and `test:catalog` passed. Direct-upstream
-routing (`group/gpt-6.1-sol` → `guarded-xingchi` → Xingchi upstream) was also
-verified live against Magpie: single routing & usage entry (no double-count),
-preserved caller `agent` identity, custom upstream headers applied, and
-`workbuddy/deepseek-v4.1-flash` compaction fallback verified end-to-end.
+Validation on 2026-12-06: all 19 legacy compaction scenarios, 25 provider
+regression scenarios (including dynamic multi-target exports, byte-size cap
+compaction, upstream `/models` discovery, and icon inheritance), and
+`test:catalog` (real Magpie CLI dynamic registration of `guarded-xingchi` +
+`guarded-freegg`) passed. Live Magpie verification confirmed direct upstream
+routing, single routing & usage recording, preserved caller `agent` identity,
+inherited icons & Magpie model display names, and zero local ports.
 
 The Codex plugin has a separate integration suite, which requires the Codex CLI
 on `PATH` and uses an isolated temporary home plus a local fake model:

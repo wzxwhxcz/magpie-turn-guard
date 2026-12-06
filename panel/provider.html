@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+<script src="_magpie/bridge.js"></script>
+<script src="provider.js" defer></script>
+</head>
+<body>
+<div class="tg-wrap">
+  <div id="tg-picker" class="tg-picker" hidden>
+    <div class="tg-picker-row">
+      <label for="tg-provider-select">选择要保护的中转站 Provider</label>
+      <select id="tg-provider-select"></select>
+    </div>
+    <div id="tg-enabled-chips" class="tg-chips"></div>
+  </div>
+
+  <div class="tg-head">
+    <div>
+      <div class="tg-title-row">
+        <strong id="tg-title">Turn Guard · 自动压缩保护</strong>
+        <span id="tg-badge" class="tg-badge">读取中…</span>
+      </div>
+      <p id="tg-sub" class="tg-muted">按需为当前中转站生成直连保护入口，并在路由组选中时自动折叠超长历史。</p>
+    </div>
+    <label class="tg-switch" title="启用或关闭此中转站的自动压缩保护">
+      <input id="tg-enabled" type="checkbox">
+      <span class="tg-slider"></span>
+    </label>
+  </div>
+
+  <div id="tg-body" class="tg-body">
+    <div class="tg-grid">
+      <div class="tg-field">
+        <label for="tg-user-threshold">用户消息触发阈值</label>
+        <input id="tg-user-threshold" type="number" min="0" step="1" placeholder="继承全局">
+      </div>
+      <div class="tg-field">
+        <label for="tg-user-cap">用户消息硬上限</label>
+        <input id="tg-user-cap" type="number" min="0" step="1" placeholder="继承全局">
+      </div>
+      <div class="tg-field">
+        <label for="tg-turn-threshold">模型回合触发阈值</label>
+        <input id="tg-turn-threshold" type="number" min="0" step="1" placeholder="继承全局">
+      </div>
+      <div class="tg-field">
+        <label for="tg-turn-cap">模型回合硬上限</label>
+        <input id="tg-turn-cap" type="number" min="0" step="1" placeholder="继承全局">
+      </div>
+      <div class="tg-field">
+        <label for="tg-bytes-threshold">请求体触发阈值 (KB)</label>
+        <input id="tg-bytes-threshold" type="number" min="0" step="50" placeholder="0 = 不限制">
+      </div>
+      <div class="tg-field">
+        <label for="tg-bytes-cap">请求体硬上限 (KB)</label>
+        <input id="tg-bytes-cap" type="number" min="0" step="50" placeholder="0 = 不限制">
+      </div>
+    </div>
+    <p class="tg-hint">填 <code>0</code> 表示关闭该维度限制；留空表示继承全局默认值。针对易报 HTTP 413 的中转（如 1.5MB 上限），可只开请求体上限（如 1000 / 1350 KB）。</p>
+
+    <details class="tg-adv">
+      <summary>高级覆盖（摘要模型、超时与保留历史，留空继承全局）</summary>
+      <div class="tg-grid tg-adv-grid">
+        <div class="tg-field">
+          <label for="tg-keep-users">保留最近用户消息</label>
+          <input id="tg-keep-users" type="number" min="1" step="1" placeholder="继承全局">
+        </div>
+        <div class="tg-field">
+          <label for="tg-keep-turns">保留最近模型回合</label>
+          <input id="tg-keep-turns" type="number" min="1" step="1" placeholder="继承全局">
+        </div>
+        <div class="tg-field tg-span2">
+          <label for="tg-models">模型列表覆盖（逗号分隔，留空自动读取原 Provider 模型）</label>
+          <input id="tg-models" type="text" placeholder="例如：gpt-6.1-sol, gpt-6.2-sol">
+        </div>
+        <div class="tg-field tg-span2">
+          <label for="tg-compact-model">主摘要模型（直接 provider/model，留空继承全局）</label>
+          <input id="tg-compact-model" type="text" placeholder="留空 = 继承全局（空则跟随当前执行模型）">
+        </div>
+        <div class="tg-field">
+          <label for="tg-fallback-enabled">启用备用摘要模型</label>
+          <select id="tg-fallback-enabled">
+            <option value="">继承全局</option>
+            <option value="true">开启</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div class="tg-field">
+          <label for="tg-fallback-model">备用摘要模型</label>
+          <input id="tg-fallback-model" type="text" placeholder="例如：workbuddy/deepseek-v4.1-flash">
+        </div>
+        <div class="tg-field">
+          <label for="tg-local-enabled">模型都失败时本地兜底</label>
+          <select id="tg-local-enabled">
+            <option value="">继承全局</option>
+            <option value="true">开启</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div class="tg-field">
+          <label for="tg-reasoning">摘要推理强度</label>
+          <select id="tg-reasoning">
+            <option value="">继承全局</option>
+            <option value="low">低 (low)</option>
+            <option value="medium">中 (medium)</option>
+            <option value="high">高 (high)</option>
+            <option value="xhigh">极高 (xhigh)</option>
+          </select>
+        </div>
+        <div class="tg-field">
+          <label for="tg-primary-sec">主模型单次上限 (秒)</label>
+          <input id="tg-primary-sec" type="number" min="5" max="240" step="5" placeholder="继承全局">
+        </div>
+        <div class="tg-field">
+          <label for="tg-fallback-sec">备用模型单次上限 (秒)</label>
+          <input id="tg-fallback-sec" type="number" min="5" max="240" step="5" placeholder="继承全局">
+        </div>
+        <div class="tg-field tg-span2">
+          <label for="tg-total-sec">整次压缩总上限 (秒，包含分片与回退)</label>
+          <input id="tg-total-sec" type="number" min="10" max="600" step="5" placeholder="继承全局">
+        </div>
+      </div>
+    </details>
+  </div>
+
+  <div class="tg-foot">
+    <p id="tg-status" class="tg-muted" role="status"></p>
+    <div class="tg-actions">
+      <button id="tg-reset" type="button" class="tg-btn tg-btn-ghost">恢复默认</button>
+      <button id="tg-save" type="button" class="tg-btn tg-btn-primary">保存配置</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>

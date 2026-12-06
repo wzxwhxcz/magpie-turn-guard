@@ -32,7 +32,8 @@ import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   DEFAULTS, isUserMsg, isAssistantMsg, isClientMsg, isCompaction, isTrigger,
-  MODEL_SIDE, TOOL_OUT, countStats, atCap, validateOptions,
+  MODEL_SIDE, TOOL_OUT, countStats, atCap, belowThresholds, isNearCap,
+  bodyBytes, resolveTargetOptions, directHookProviders,
 } from "./turn-guard.shared.js";
 
 function resolveHome() {
@@ -185,16 +186,20 @@ function isCleanCut(items, i) {
 }
 
 // Smallest clean cut index in (from, lastUserIdx] whose tail satisfies
-// both keep budgets; if none does, the smallest clean cut after
-// lastUserIdx that satisfies the turn budget (a single user turn with
-// more tool rounds than the budget); if still none, the last clean cut.
-function chooseCut(items, from, lastUserIdx, opts) {
+// all keep budgets (user count, turn count, and byte budget when enabled);
+// if none does, the smallest clean cut after lastUserIdx that fits; if still
+// none, the last clean cut.
+function chooseCut(items, from, lastUserIdx, opts, body = null) {
   let lastClean = -1;
+  const maxTailBytes = opts.bodyBytesCap > 0
+    ? Math.max(8192, Math.floor(Math.min(opts.bodyBytesThreshold || opts.bodyBytesCap, opts.bodyBytesCap) * 0.7))
+    : 0;
   for (let i = from; i <= items.length; i++) {
     if (!isCleanCut(items, i)) continue;
     lastClean = i;
     const s = countStats(items, i);
     if (s.users <= opts.keepRecentUsers && s.turns <= opts.keepRecentTurns) {
+      if (maxTailBytes > 0 && bodyBytes(items.slice(i), body) > maxTailBytes) continue;
       if (i <= lastUserIdx) return i;
       return i; // first clean cut past the last user turn that fits
     }
@@ -348,7 +353,11 @@ async function compactWithFallback(items, target, reqMeta, opts, signal, deadlin
     const ctl = new AbortController();
     const abort = () => ctl.abort(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => ctl.abort(new Error(`${attempt.stage} compaction timed out`)), budget);
+    const timer = setTimeout(() => {
+      const tErr = new Error(`${attempt.stage} compaction timed out`);
+      tErr.isTimeout = true;
+      ctl.abort(tErr);
+    }, budget);
     try {
       const item = await callCompaction(items, attempt.model, reqMeta, opts, ctl.signal);
       if (i > 0) logWarn("fallback compaction succeeded");
@@ -379,10 +388,14 @@ export function prepareForProvider(body, ctx) {
 async function foldRequest(body, ctx, blocking) {
   try {
     ctx.signal?.throwIfAborted();
-    const opts = validateOptions(ctx.options || {});
     if (!body || !Array.isArray(body.input) || typeof body.model !== "string") return undefined;
-    const provider = body.model.split("/")[0];
-    if (!opts.providers.includes(provider)) return undefined;
+    const slash = body.model.indexOf("/");
+    if (slash <= 0) return undefined;
+    const provider = body.model.slice(0, slash);
+    const modelName = body.model.slice(slash + 1);
+    const rawOptions = ctx.options || {};
+    const opts = resolveTargetOptions(rawOptions, provider, modelName);
+    if (!blocking && !directHookProviders(rawOptions).includes(provider)) return undefined;
 
     let input = body.input;
 
@@ -391,8 +404,7 @@ async function foldRequest(body, ctx, blocking) {
     // before hooks, except for providers configured with native compaction).
     let triggerItem = null;
     if (input.some(isTrigger)) {
-      const histStats = countStats(input.filter((it) => !isTrigger(it)), 0);
-      if (histStats.users + 1 < opts.userCap && histStats.turns < opts.turnCap) return undefined;
+      if (!atCap(input, opts, body)) return undefined;
       triggerItem = input.find(isTrigger);
       input = input.filter((it) => !isTrigger(it));
       body = { ...body, input };
@@ -459,9 +471,9 @@ async function foldRequest(body, ctx, blocking) {
     const effective = priorLive ? [...head, ...keptSysPrior, priorLive, ...rest] : input;
     const effStats = countStats(effective, 0);
 
-    // Below both thresholds: send the spliced history if we have one,
+    // Below all active thresholds: send the spliced history if we have one,
     // the raw request if we don't. Avoid rewriting state on every cache hit.
-    if (effStats.users < opts.userThreshold && effStats.turns < opts.turnThreshold) {
+    if (belowThresholds(effective, effStats, opts, body)) {
       if (priorLive) {
         if (Date.now() - (sess.updatedAt || 0) > TOUCH_INTERVAL_MS) {
           sess.updatedAt = Date.now();
@@ -472,13 +484,13 @@ async function foldRequest(body, ctx, blocking) {
       return undefined;
     }
 
-    const nearCap =
-      effStats.users >= opts.userCap - 1 || effStats.turns >= opts.turnCap - 3;
+    const nearCap = isNearCap(effective, effStats, opts, body);
 
     // Never reuse a job for a different history branch just because the
     // opening messages/session match. Appending to its snapshot is safe.
     const policyHash = hashItems([opts.compactModel, opts.fallbackEnabled, opts.fallbackModel,
-      opts.localFallbackEnabled, opts.primaryAttemptTimeoutMs, opts.fallbackAttemptTimeoutMs, opts.compactTimeoutMs]);
+      opts.localFallbackEnabled, opts.primaryAttemptTimeoutMs, opts.fallbackAttemptTimeoutMs,
+      opts.compactTimeoutMs, opts.userCap, opts.turnCap, opts.bodyBytesCap, opts.bodyBytesThreshold]);
     let pending = [...inflight.values()].find((entry) => entry.policyHash === policyHash && keys.includes(entry.headKey) &&
       entry.cut <= input.length && hashItems(input.slice(0, entry.cut)) === entry.snapshotHash);
     if (!pending) {
@@ -500,7 +512,7 @@ async function foldRequest(body, ctx, blocking) {
       }
       if (lastUserIdx < 0) lastUserIdx = firstUser;
 
-      const cut = chooseCut(input, restStart + 1, lastUserIdx, opts);
+      const cut = chooseCut(input, restStart + 1, lastUserIdx, opts, body);
       if (cut <= restStart) return priorLive ? out({ ...body, input: effective }) : undefined;
 
       const foldRaw = input.slice(restStart, cut);
@@ -550,10 +562,16 @@ async function foldRequest(body, ctx, blocking) {
             }
             const carryItem = item ? toLiveItem(item) : null;
             let chosen = -1;
+            const maxSliceBytes = opts.bodyBytesCap > 0 ? Math.max(8192, Math.floor(opts.bodyBytesCap * 0.85)) : 0;
             for (const e of ends) {
               if (e <= pos) continue;
-              const s = countStats([...head, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, e)], 0);
-              if (s.users <= opts.userCap - 2 && s.turns <= opts.turnCap - 5) {
+              const candidate = [...head, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, e)];
+              const s = countStats(candidate, 0);
+              const fitsUsers = opts.userCap <= 0 || s.users <= opts.userCap - 2;
+              const fitsTurns = opts.turnCap <= 0 || s.turns <= opts.turnCap - 5;
+              const fitsBytes = maxSliceBytes <= 0 ||
+                bodyBytes([...head, ...keptSys, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, e), { type: "compaction_trigger" }]) <= maxSliceBytes;
+              if (fitsUsers && fitsTurns && fitsBytes) {
                 chosen = e;
               } else {
                 if (chosen < 0) chosen = e;
@@ -610,7 +628,7 @@ async function foldRequest(body, ctx, blocking) {
           failedCooldown.delete(headKey);
           return item;
         } catch (err) {
-          if (!timedOut) {
+          if (!timedOut && !err?.isTimeout) {
             failedCooldown.set(headKey, Date.now());
           }
           logWarn(`background fold failed (${targetModel}, users=${effStats.users}, turns=${effStats.turns}): ${err?.message || "unknown error"}`);

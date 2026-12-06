@@ -1,26 +1,107 @@
-// A routed provider, not an onProvider middleware: it is entered only when
-// Magpie selects this group member. Casa's attempts never execute this code.
-// Main inference goes directly to Xingchi's configured upstream endpoint (read
-// from Magpie's providers.json) to avoid looping back through Magpie's gateway
-// (which double-counts usage, drops caller agent identity, and re-runs hooks).
+// Generic routed provider factory, not an onProvider middleware: each guarded-<id>
+// provider is entered only when Magpie selects that group member. Unprotected
+// members (e.g. Casa) never execute this code.
+// Main inference connects directly to the target provider's upstream endpoint
+// (read dynamically from Magpie's providers.json) to avoid looping back through
+// Magpie's gateway (no double-counting, no lost agent identity, no duplicate hooks).
 // Compaction summary requests still go through Magpie's gateway so any
 // configured primary/fallback provider can generate sealed summaries.
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { gatewayToken, prepareForProvider } from "./turn-guard.hooks.js";
-import { validateOptions, atCap } from "./turn-guard.shared.js";
+import {
+  atCap,
+  guardedProviderId,
+  isGuardedProviderId,
+  isValidTargetId,
+  resolveTargetOptions,
+} from "./turn-guard.shared.js";
 
-const PROVIDER = "guarded-xingchi";
-const UPSTREAM_PROVIDER = "xingchi";
-const MODEL = "gpt-6.1-sol";
-const TARGET = `${UPSTREAM_PROVIDER}/${MODEL}`;
-const BASE = "turn-guard://local/v1";
+const VARIANTS = Object.fromEntries(
+  ["low", "medium", "high", "xhigh", "max", "ultra"].map((level) => [level, {}]),
+);
 
-let upstreamCache = null;
+let providersFileCache = null;
+let targetModelsCache = new Map();
+let modelsCatalogCache = null;
 
 function resolveHome() {
   return process.env.HOME || process.env.USERPROFILE || homedir();
+}
+
+function cacheDirs() {
+  const dirs = [];
+  if (process.env.XDG_CACHE_HOME) dirs.push(join(process.env.XDG_CACHE_HOME, "magpie"));
+  dirs.push(join(resolveHome(), ".cache", "magpie"));
+  return [...new Set(dirs)];
+}
+
+function loadTargetCachedModels(targetId) {
+  for (const dir of cacheDirs()) {
+    const filePath = join(dir, "models", `${targetId}.json`);
+    let mtimeMs;
+    try {
+      mtimeMs = statSync(filePath).mtimeMs;
+    } catch {
+      continue;
+    }
+    const prev = targetModelsCache.get(targetId);
+    if (prev && prev.filePath === filePath && prev.mtimeMs === mtimeMs) {
+      return prev.map;
+    }
+    try {
+      const data = JSON.parse(readFileSync(filePath, "utf8"));
+      const rows = Array.isArray(data?.models) ? data.models : [];
+      const map = new Map();
+      for (const row of rows) {
+        const id = typeof row?.ID === "string" ? row.ID.trim() : (typeof row?.id === "string" ? row.id.trim() : "");
+        if (!id) continue;
+        const name = typeof row?.Name === "string" ? row.Name.trim() : (typeof row?.name === "string" ? row.name.trim() : "");
+        map.set(id, { id, name });
+      }
+      targetModelsCache.set(targetId, { filePath, mtimeMs, map });
+      return map;
+    } catch {
+      return new Map();
+    }
+  }
+  return new Map();
+}
+
+function loadMagpieModelNames() {
+  for (const dir of cacheDirs()) {
+    const filePath = join(dir, "models.json");
+    let mtimeMs;
+    try {
+      mtimeMs = statSync(filePath).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (modelsCatalogCache && modelsCatalogCache.filePath === filePath && modelsCatalogCache.mtimeMs === mtimeMs) {
+      return modelsCatalogCache.names;
+    }
+    try {
+      const data = JSON.parse(readFileSync(filePath, "utf8"));
+      const names = new Map();
+      const preferred = ["openai", "anthropic", "google", "deepseek", "zhipuai", "moonshotai", "xai", "qwen"];
+      const order = [...preferred, ...Object.keys(data || {}).filter((k) => !preferred.includes(k))];
+      for (const provId of order) {
+        const models = data?.[provId]?.models;
+        if (!models || typeof models !== "object") continue;
+        for (const [id, def] of Object.entries(models)) {
+          if (names.has(id)) continue;
+          const n = typeof def?.name === "string" ? def.name.trim() : "";
+          if (n && n !== id) names.set(id, n);
+        }
+      }
+      modelsCatalogCache = { filePath, mtimeMs, names };
+      return names;
+    } catch {
+      return new Map();
+    }
+  }
+  return new Map();
 }
 
 function providersFilePaths() {
@@ -29,6 +110,8 @@ function providersFilePaths() {
     paths.push(join(process.env.XDG_CONFIG_HOME, "magpie", "providers.json"));
   }
   paths.push(join(resolveHome(), ".config", "magpie", "providers.json"));
+  const cwdPath = join(process.cwd(), "providers.json");
+  if (!paths.includes(cwdPath)) paths.push(cwdPath);
   return [...new Set(paths)];
 }
 
@@ -45,7 +128,42 @@ function extractApiKey(entry) {
   return "";
 }
 
-function loadUpstreamProvider(providerId = UPSTREAM_PROVIDER) {
+const ICON_MIMES = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+};
+const MAX_ICON_BYTES = 1024 * 1024;
+
+function resolveProviderIcon(iconSpec, configDir) {
+  if (typeof iconSpec !== "string") return "";
+  const trimmed = iconSpec.trim();
+  if (!trimmed) return "";
+  if (/^(https:\/\/|data:image\/)/i.test(trimmed) && trimmed.length <= 3 << 19) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("file:") && configDir) {
+    const name = trimmed.slice(5).trim();
+    if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) return "";
+    const mime = ICON_MIMES[extname(name).toLowerCase()];
+    if (!mime) return "";
+    try {
+      const buf = readFileSync(join(configDir, "icons", name));
+      if (!buf.length || buf.length > MAX_ICON_BYTES) return "";
+      const uri = `data:${mime};base64,${buf.toString("base64")}`;
+      return uri.length <= 3 << 19 ? uri : "";
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+function readProvidersData() {
   for (const filePath of providersFilePaths()) {
     let mtimeMs;
     try {
@@ -53,60 +171,127 @@ function loadUpstreamProvider(providerId = UPSTREAM_PROVIDER) {
     } catch {
       continue;
     }
-    if (upstreamCache && upstreamCache.filePath === filePath &&
-        upstreamCache.mtimeMs === mtimeMs && upstreamCache.providerId === providerId) {
-      return upstreamCache.value;
+    if (providersFileCache && providersFileCache.filePath === filePath && providersFileCache.mtimeMs === mtimeMs) {
+      return providersFileCache;
     }
     try {
       const data = JSON.parse(readFileSync(filePath, "utf8"));
       const list = Array.isArray(data?.providers) ? data.providers : [];
-      const entry = list.find((p) => p && p.id === providerId);
-      if (!entry) {
-        upstreamCache = { filePath, mtimeMs, providerId, value: null };
-        return null;
-      }
-      const rawUrl = [entry.responses, entry.url, entry.chat].find((u) => typeof u === "string" && u.trim())?.trim() || "";
-      const apiKey = extractApiKey(entry);
-      if (!rawUrl || !apiKey) {
-        upstreamCache = { filePath, mtimeMs, providerId, value: null };
-        return null;
-      }
-      const url = new URL(rawUrl);
-      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-        upstreamCache = { filePath, mtimeMs, providerId, value: null };
-        return null;
-      }
-      const trimmed = url.href.replace(/\/+$/, "");
-      const responsesUrl = trimmed.endsWith("/responses") ? trimmed : `${trimmed}/responses`;
-      const headers = {};
-      if (entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)) {
-        for (const [k, v] of Object.entries(entry.headers)) {
-          if (typeof v === "string" && v) headers[k] = v;
-        }
-      }
-      const value = { responsesUrl, key: apiKey, headers };
-      upstreamCache = { filePath, mtimeMs, providerId, value };
-      return value;
+      providersFileCache = { filePath, configDir: dirname(filePath), mtimeMs, list };
+      return providersFileCache;
     } catch {
-      upstreamCache = null;
-      return null;
+      providersFileCache = null;
+      return { filePath: "", configDir: "", list: [] };
     }
   }
-  upstreamCache = null;
-  return null;
+  providersFileCache = null;
+  return { filePath: "", configDir: "", list: [] };
+}
+
+function parseModelList(value) {
+  if (Array.isArray(value)) {
+    return [...new Set(value.map((m) => (typeof m === "string" ? m.trim() : "")).filter(Boolean))];
+  }
+  if (typeof value === "string") {
+    return [...new Set(value.split(/[\s,]+/).map((m) => m.trim()).filter(Boolean))];
+  }
+  return [];
+}
+
+export function loadUpstreamProvider(targetId) {
+  const { list, configDir } = readProvidersData();
+  const entry = list.find((p) => p && p.id === targetId);
+  if (!entry) return null;
+  const rawUrl = [entry.responses, entry.url, entry.chat].find((u) => typeof u === "string" && u.trim())?.trim() || "";
+  const apiKey = extractApiKey(entry);
+  if (!rawUrl || !apiKey) return null;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+  const trimmed = url.href.replace(/\/+$/, "");
+  const responsesUrl = trimmed.endsWith("/responses") ? trimmed : `${trimmed}/responses`;
+  const baseUrl = responsesUrl.replace(/\/responses$/, "");
+  const headers = {};
+  if (entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)) {
+    for (const [k, v] of Object.entries(entry.headers)) {
+      if (typeof v === "string" && v) headers[k] = v;
+    }
+  }
+  const models = parseModelList(entry.models);
+  const pickedFrom = parseModelList(entry.pickedFrom);
+  const icon = resolveProviderIcon(entry.icon, configDir);
+  return {
+    id: targetId,
+    name: (typeof entry.name === "string" && entry.name.trim()) ? entry.name.trim() : targetId,
+    baseUrl,
+    responsesUrl,
+    key: apiKey,
+    headers,
+    models,
+    pickedFrom,
+    icon,
+    listOff: entry.listOff === true,
+  };
+}
+
+function resolveModelName(modelId, cachedTargetModels) {
+  const fromTarget = cachedTargetModels?.get(modelId)?.name;
+  if (fromTarget && fromTarget !== modelId) return fromTarget;
+  const fromMagpie = loadMagpieModelNames().get(modelId);
+  if (fromMagpie) return fromMagpie;
+  return fromTarget || modelId;
+}
+
+function buildModelDef(modelId, cachedTargetModels) {
+  return {
+    name: resolveModelName(modelId, cachedTargetModels),
+    reasoning: true,
+    tool_call: true,
+    limit: { context: 272000, output: 64000 },
+    modalities: { input: ["text", "image"], output: ["text"] },
+    variants: VARIANTS,
+  };
+}
+
+function configuredModels(targetId, options, upstream, cachedTargetModels) {
+  const targetCfg = options?.targets?.[targetId];
+  const explicit = parseModelList(targetCfg?.models);
+  if (explicit.length) return explicit;
+  if (upstream?.models?.length) return upstream.models;
+  if (upstream?.pickedFrom?.length) return upstream.pickedFrom;
+  if (cachedTargetModels?.size) return [...cachedTargetModels.keys()];
+  return [];
 }
 
 function errorResponse(status, message) {
   return Response.json({ error: { type: "turn_guard_error", message } }, { status });
 }
 
-async function guardedFetch(input, init = {}, options) {
+function extractBareModel(rawModel, guardedId) {
+  if (typeof rawModel !== "string" || !rawModel.trim()) return "";
+  const value = rawModel.trim();
+  if (value.startsWith(`${guardedId}/`)) {
+    const bare = value.slice(guardedId.length + 1);
+    return bare && !bare.includes("/") ? bare : "";
+  }
+  if (value.includes("/")) return "";
+  return value;
+}
+
+async function guardedFetch(targetId, input, init = {}, options = {}) {
+  const guardedId = guardedProviderId(targetId);
   const signal = init.signal;
   signal?.throwIfAborted();
   const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
   if ((init.method || (input instanceof Request ? input.method : "POST")).toUpperCase() !== "POST" ||
       !url.pathname.endsWith("/responses")) {
-    return errorResponse(400, "guarded-xingchi supports POST /responses only");
+    return errorResponse(400, `${guardedId} supports POST /responses only`);
   }
   let body;
   try {
@@ -115,39 +300,49 @@ async function guardedFetch(input, init = {}, options) {
   } catch {
     return errorResponse(400, "invalid Responses request JSON");
   }
-  if (!body || typeof body !== "object" || Array.isArray(body) ||
-      ![MODEL, `${PROVIDER}/${MODEL}`].includes(body.model)) {
-    return errorResponse(400, "guarded-xingchi only serves gpt-6.1-sol");
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse(400, "invalid Responses request JSON");
+  }
+  const bareModel = extractBareModel(body.model, guardedId);
+  if (!bareModel) {
+    return errorResponse(400, `${guardedId} requires a model id served by ${targetId}`);
   }
   if (body.previous_response_id) {
-    return errorResponse(400, "guarded-xingchi requires full input history; unresolved previous_response_id is not supported");
+    return errorResponse(400, `${guardedId} requires full input history; unresolved previous_response_id is not supported`);
   }
   if (typeof body.input === "string") body.input = [{ role: "user", content: body.input }];
   if (!Array.isArray(body.input)) return errorResponse(400, "Responses input must be a string or an array");
   // A compaction sent to the wrapper itself would recurse into its summary
   // route. The engine's own summary requests always name a direct provider.
   if (body.input.some((item) => item?.type === "compaction_trigger")) {
-    return errorResponse(400, "send compaction requests to a direct provider/model, not guarded-xingchi");
+    return errorResponse(400, `send compaction requests to a direct provider/model, not ${guardedId}`);
   }
-  const opts = validateOptions(options);
-  opts.providers = [UPSTREAM_PROVIDER];
+
+  const opts = resolveTargetOptions(options, targetId, bareModel);
   const token = gatewayToken();
   if (!token) return errorResponse(503, "Magpie gateway credential is missing from the Codex provider configuration");
-  const upstream = loadUpstreamProvider(UPSTREAM_PROVIDER);
+  const upstream = loadUpstreamProvider(targetId);
   if (!upstream) {
-    return errorResponse(503, "Xingchi upstream URL or API key is missing from Magpie providers.json");
+    return errorResponse(503, `${targetId} upstream URL or API key is missing from Magpie providers.json`);
   }
+  const allowedModels = configuredModels(targetId, options, upstream, loadTargetCachedModels(targetId));
+  if (allowedModels.length && !allowedModels.includes(bareModel)) {
+    return errorResponse(400, `${guardedId} only serves configured models for ${targetId}: ${allowedModels.join(", ")}`);
+  }
+
   const incoming = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
   const session = incoming.get("x-turn-guard-session") || incoming.get("x-magpie-session") || incoming.get("x-session-id") || incoming.get("session_id") || "";
-  const forwarded = { ...body, model: TARGET };
+  const forwarded = { ...body, model: `${targetId}/${bareModel}` };
   const prepared = await prepareForProvider(forwarded, { options: opts, signal, session }) || forwarded;
   signal?.throwIfAborted();
-  if (atCap(prepared.input, opts)) {
-    return errorResponse(503, "turn-guard: no usable context summary was produced; over-limit history was not sent to Xingchi");
+  if (atCap(prepared.input, opts, prepared)) {
+    const label = targetId === "xingchi" ? "Xingchi" : targetId;
+    return errorResponse(503, `turn-guard: no usable context summary was produced; over-limit history was not sent to ${label}`);
   }
+
   // Never forward the wrapper account's sentinel key, cookies or arbitrary
-  // client auth headers. Apply Xingchi's configured headers and API key
-  // directly from Magpie's providers.json and send directly to upstream.
+  // client auth headers. Apply the target provider's configured headers and
+  // API key directly from Magpie's providers.json and send directly upstream.
   const headers = new Headers({
     "content-type": "application/json",
     "accept": body.stream ? "text/event-stream" : "application/json",
@@ -159,59 +354,102 @@ async function guardedFetch(input, init = {}, options) {
     headers.set("authorization", `Bearer ${upstream.key}`);
   }
   if (!headers.has("user-agent")) {
-    headers.set("user-agent", "turn-guard/2.7");
+    headers.set("user-agent", "turn-guard/3.0");
   }
   if (session && !headers.has("session_id")) {
     headers.set("session_id", session);
   }
-  const upstreamBody = { ...prepared, model: MODEL };
-  // Exactly one direct inference request to Xingchi's upstream endpoint,
-  // avoiding a second hop back through Magpie's gateway.
+  const upstreamBody = { ...prepared, model: bareModel };
   return fetch(upstream.responsesUrl, {
-    method: "POST", headers, body: JSON.stringify(upstreamBody), signal,
+    method: "POST",
+    headers,
+    body: JSON.stringify(upstreamBody),
+    signal,
   });
 }
 
-export default async function TurnGuardProvider(_input, options = {}) {
+async function fetchUpstreamModels(upstream, signal) {
+  const headers = new Headers({ accept: "application/json" });
+  for (const [name, value] of Object.entries(upstream.headers)) {
+    headers.set(name, value);
+  }
+  if (!headers.has("authorization")) {
+    headers.set("authorization", `Bearer ${upstream.key}`);
+  }
+  const timeout = AbortSignal.timeout(5000);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const res = await fetch(`${upstream.baseUrl}/models`, { headers, signal: combined });
+  if (!res.ok) return [];
+  const data = await res.json();
+  const rows = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+  return [...new Set(rows.map((r) => (typeof r?.id === "string" ? r.id.trim() : "")).filter((id) => id && !id.includes("/")))];
+}
+
+export async function createGuardedProvider(targetId, _input = {}, options = {}) {
+  if (!isValidTargetId(targetId) || isGuardedProviderId(targetId)) {
+    throw new Error(`invalid turn-guard target provider id: ${targetId}`);
+  }
+  const guardedId = guardedProviderId(targetId);
+  const base = `turn-guard://${targetId}/v1`;
+  const initialUpstream = loadUpstreamProvider(targetId);
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {};
-      cfg.provider[PROVIDER] ??= {
-        name: "Xingchi · Turn Guard",
+      if (cfg.provider[guardedId]) return;
+      const upstream = loadUpstreamProvider(targetId);
+      const cached = loadTargetCachedModels(targetId);
+      const displayName = targetId === "xingchi"
+        ? "Xingchi · Turn Guard"
+        : `${upstream?.name || targetId} · Turn Guard`;
+      let list = configuredModels(targetId, options, upstream, cached);
+      if (!list.length) list = ["gpt-6.1-sol"];
+      cfg.provider[guardedId] = {
+        name: displayName,
         npm: "@ai-sdk/openai",
-        api: BASE,
-        models: {
-          [MODEL]: {
-            name: "GPT-6.1 Sol · Turn Guard",
-            reasoning: true,
-            tool_call: true,
-            limit: { context: 272000, output: 64000 },
-            modalities: { input: ["text", "image"], output: ["text"] },
-            variants: Object.fromEntries(["low", "medium", "high", "xhigh", "max", "ultra"].map((level) => [level, {}])),
-          },
-        },
+        api: base,
+        models: Object.fromEntries(list.map((id) => [id, buildModelDef(id, cached)])),
       };
     },
+    models: async (providerInfo, ctx = {}) => {
+      const upstream = loadUpstreamProvider(targetId);
+      const cached = loadTargetCachedModels(targetId);
+      let list = configuredModels(targetId, options, upstream, cached);
+      if (!list.length && upstream && !upstream.listOff) {
+        try {
+          list = await fetchUpstreamModels(upstream, ctx.signal);
+        } catch {}
+      }
+      if (!list.length) return providerInfo?.models || {};
+      return Object.fromEntries(list.map((id) => [id, buildModelDef(id, cached)]));
+    },
     auth: {
-      provider: PROVIDER,
+      provider: guardedId,
+      ...(initialUpstream?.icon ? { icon: initialUpstream.icon } : {}),
       methods: [{
         type: "api",
         keyless: true,
-        label: "Enable local guard (reuse Magpie configuration)",
+        label: `Enable local guard for ${targetId} (reuse Magpie configuration)`,
+        labels: { zh: `启用 ${targetId} 本地压缩保护（复用 Magpie 原配置）` },
         authorize: async () => gatewayToken()
-            ? { type: "success", key: "turn-guard-local" }
-            : { type: "failed", error: "Configure Magpie's Codex gateway credential before enabling the local guard" },
+          ? { type: "success", key: "turn-guard-local" }
+          : { type: "failed", error: "Configure Magpie's Codex gateway credential before enabling the local guard" },
       }],
       loader: async () => ({
-        baseURL: BASE,
+        baseURL: base,
         apiKey: "turn-guard-local",
-        fetch: (input, init) => guardedFetch(input, init, options),
+        fetch: (input, init) => guardedFetch(targetId, input, init, options),
       }),
     },
     "chat.headers": async (input, output) => {
-      if (input.model?.providerID === PROVIDER && input.sessionID) {
+      if (input.model?.providerID === guardedId && input.sessionID) {
         output.headers["x-turn-guard-session"] = input.sessionID;
       }
     },
   };
+}
+
+// Backward-compatible default export for direct ESM imports (e.g. unit tests).
+export default async function TurnGuardProvider(input, options = {}) {
+  return createGuardedProvider("xingchi", input, options);
 }
