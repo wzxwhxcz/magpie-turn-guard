@@ -33,7 +33,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   DEFAULTS, isUserMsg, isAssistantMsg, isClientMsg, isCompaction, isTrigger,
   MODEL_SIDE, TOOL_OUT, countStats, atCap, belowThresholds, isNearCap,
-  bodyBytes, resolveTargetOptions, directHookProviders,
+  bodyBytes, resolveTargetOptions, directHookProviders, pruneToolOutputs,
 } from "./turn-guard.shared.js";
 
 function resolveHome() {
@@ -496,6 +496,16 @@ async function foldRequest(body, ctx, blocking) {
     const rest = input.slice(restStart);
     const keptSysPrior = priorLive && Array.isArray(sess.keptSys) ? sess.keptSys : [];
     const effective = priorLive ? [...head, ...keptSysPrior, priorLive, ...rest] : input;
+    // Fork change: deterministic fast pre-pass (ported from fusion-bypass).
+    // Truncate oversized tool outputs in the old region. If that alone brings
+    // the request under all thresholds, return the pruned body and spend no
+    // model call. Otherwise DISCARD the pruning and run the normal fold /
+    // summary logic on the ORIGINAL input, so the fold's prefix-hash matching
+    // and cut selection stay consistent.
+    const pruned = pruneToolOutputs(effective, opts.keepRecentUsers, opts.keepRecentTurns);
+    if (pruned.changed && belowThresholds(pruned.items, countStats(pruned.items, 0), opts, body)) {
+      return out({ ...body, input: pruned.items });
+    }
     const effStats = countStats(effective, 0);
 
     // Below all active thresholds: send the spliced history if we have one,

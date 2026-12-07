@@ -62,17 +62,21 @@
       "keepRecentUsers": 3,
       "keepRecentTurns": 20,
       "providers": [
-        "xingchi"
+        "xingchi",
+        "omniai"
       ],
       "retryCooldownMs": 15000,
       "userCap": 20,
       "userThreshold": 18,
       "turnCap": 100,
       "turnThreshold": 90,
-      "bodyBytesThreshold": 0,
-      "bodyBytesCap": 0,
+      "bodyBytesThreshold": 409600,
+      "bodyBytesCap": 524288,
       "targets": {
         "xingchi": {
+          "enabled": true
+        },
+        "omniai": {
           "enabled": true
         }
       }
@@ -86,5 +90,5 @@
     "test:integration": "bun scripts/test-provider-integration.js",
     "test:catalog": "bun scripts/test-provider-catalog.js"
   },
-  "version": "3.0.0"
+  "version": "3.0.0-fork.1"
 }

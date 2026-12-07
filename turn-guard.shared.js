@@ -2,13 +2,13 @@
 export const GUARDED_PREFIX = "guarded-";
 
 export const DEFAULTS = {
-  providers: ["xingchi"],
+  providers: ["xingchi", "omniai"],
   userThreshold: 18,
   turnThreshold: 90,
   userCap: 20,
   turnCap: 100,
-  bodyBytesThreshold: 0,
-  bodyBytesCap: 0,
+  bodyBytesThreshold: 409600,
+  bodyBytesCap: 524288,
   keepRecentUsers: 3,
   keepRecentTurns: 20,
   compactModel: "",
@@ -22,6 +22,7 @@ export const DEFAULTS = {
   localRecoveryRetryMs: 60000,
   retryCooldownMs: 15000,
   gatewayUrl: "http://127.0.0.1:3425/v1",
+  targets: { xingchi: { enabled: true }, omniai: { enabled: true } },
 };
 
 export const TARGET_OVERRIDE_KEYS = [
@@ -288,4 +289,90 @@ export function isNearCap(input, stats, opts, body = null) {
   if (opts.turnCap > 0 && stats.turns >= opts.turnCap - 3) return true;
   if (opts.bodyBytesCap > 0 && bodyBytes(input, body) >= Math.floor(opts.bodyBytesCap * 0.92)) return true;
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Fork change: deterministic tool-output pruning, ported from fusion-bypass
+// (v1.2.0). Before an expensive LLM summary is triggered, oversized tool
+// outputs in the old region are truncated to a cap. This is free, synchronous
+// and lossless for the conversation backbone (user + assistant text is kept);
+// only bulky tool evidence is shortened. It reduces the bytes the summarizer
+// has to process and can bring a request under the byte threshold without
+// any model call at all.
+// ---------------------------------------------------------------------------
+export const PRUNE_TOOL_OUTPUT_CHARS = 1500;
+
+function toolOutputText(item) {
+  if (!item || typeof item !== "object" || !TOOL_OUT.has(item.type)) return null;
+  const out = item.output;
+  if (typeof out === "string") return out;
+  if (Array.isArray(out)) {
+    return out.map((p) => (p && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("");
+  }
+  return null;
+}
+
+export function truncateToolOutput(item, maxChars = PRUNE_TOOL_OUTPUT_CHARS) {
+  const text = toolOutputText(item);
+  if (text === null || text.length <= maxChars) return item;
+  const kept = text.slice(0, maxChars);
+  const clone = { ...item };
+  clone.output = kept + `\n…[tool output truncated by turn-guard: kept ${maxChars} of ${text.length} chars]`;
+  return clone;
+}
+
+// Truncate oversized tool outputs in the old region (everything before the
+// protected tail: the last keepUsers user turns / keepTurns model turns).
+// Returns { items, changed, truncated }.
+export function pruneToolOutputs(items, keepUsers = 3, keepTurns = 20, maxChars = PRUNE_TOOL_OUTPUT_CHARS) {
+  // Find the start of the protected tail: protect from the keepUsers-th user
+  // message from the end onward (that user message and everything after it).
+  // Previously this used (keepUsers+1)th user + 1, which over-protected the
+  // tail of the preceding turn.
+  let seenUsers = 0;
+  let protectedFrom = items.length;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (isUserMsg(items[i])) {
+      seenUsers++;
+      if (seenUsers === keepUsers) {
+        protectedFrom = i;
+        break;
+      }
+    }
+  }
+  // Also protect the last keepTurns model turns: protect from the first
+  // model-side item of the keepTurns-th turn from the end onward.
+  let seenTurns = 0;
+  let inTurn = false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (!it || typeof it !== "object") continue;
+    if (isAssistantMsg(it) || MODEL_SIDE.has(it.type)) {
+      if (!inTurn) {
+        seenTurns++;
+        inTurn = true;
+        if (seenTurns === keepTurns) {
+          protectedFrom = Math.min(protectedFrom, i);
+          break;
+        }
+      }
+    } else if (isUserMsg(it) || TOOL_OUT.has(it.type) || isClientMsg(it)) {
+      inTurn = false;
+    }
+  }
+  if (protectedFrom <= 0) return { items, changed: false, truncated: 0 };
+  let changed = false;
+  let truncated = 0;
+  const out = items.slice();
+  for (let i = 0; i < protectedFrom; i++) {
+    if (TOOL_OUT.has(out[i]?.type)) {
+      const after = truncateToolOutput(out[i], maxChars);
+      if (after !== out[i]) {
+        out[i] = after;
+        changed = true;
+        truncated++;
+      }
+    }
+  }
+  return { items: out, changed, truncated };
 }
