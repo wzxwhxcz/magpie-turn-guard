@@ -334,10 +334,34 @@ function localRecovery(items) {
   return { type: "compaction", encrypted_content: MAGPIE_SEAL_MARK + Buffer.from(text).toString("base64") };
 }
 
-async function compactWithFallback(items, target, reqMeta, opts, signal, deadline) {
-  const models = [{ model: target, ms: opts.primaryAttemptTimeoutMs, stage: "primary" }];
-  if (opts.fallbackEnabled && opts.fallbackModel !== target) {
-    models.push({ model: opts.fallbackModel, ms: opts.fallbackAttemptTimeoutMs, stage: "fallback" });
+async function compactWithFallback(items, target, reqMeta, opts, signal, deadline, sliceState = null) {
+  const hasFallback = Boolean(opts.fallbackEnabled && opts.fallbackModel && opts.fallbackModel !== target);
+  const remainingNow = deadline - Date.now();
+  // On a multi-slice compaction job:
+  // 1. Once an earlier slice had to fall back (primary failed/timed out), stay
+  //    on the fallback model for remaining slices in the same job rather than
+  //    re-hitting a slow or failing primary.
+  // 2. On later slices when remaining budget is tight, splitting remaining time
+  //    in half starves both primary and fallback; give the full remaining
+  //    budget directly to the fallback model instead.
+  const tightSliceThresholdMs = Math.min(
+    opts.primaryAttemptTimeoutMs,
+    opts.fallbackAttemptTimeoutMs,
+    Math.floor(opts.compactTimeoutMs / 2),
+  );
+  const tightMultiSliceBudget = hasFallback &&
+    Boolean(sliceState?.sliceIndex > 0) &&
+    remainingNow < tightSliceThresholdMs;
+  const skipPrimary = hasFallback && (Boolean(sliceState?.preferFallback) || tightMultiSliceBudget);
+
+  const models = skipPrimary
+    ? [{ model: opts.fallbackModel, ms: opts.fallbackAttemptTimeoutMs, stage: "fallback" }]
+    : [
+        { model: target, ms: opts.primaryAttemptTimeoutMs, stage: "primary" },
+        ...(hasFallback ? [{ model: opts.fallbackModel, ms: opts.fallbackAttemptTimeoutMs, stage: "fallback" }] : []),
+      ];
+  if (tightMultiSliceBudget && !sliceState?.preferFallback) {
+    logWarn(`tight remaining budget (${Math.max(0, remainingNow)}ms) on slice ${sliceState.sliceIndex + 1}; using fallback directly`);
   }
   let failure = new Error("compaction time budget exhausted");
   for (let i = 0; i < models.length; i++) {
@@ -360,8 +384,11 @@ async function compactWithFallback(items, target, reqMeta, opts, signal, deadlin
     }, budget);
     try {
       const item = await callCompaction(items, attempt.model, reqMeta, opts, ctl.signal);
-      if (i > 0) logWarn("fallback compaction succeeded");
-      return { item, model: attempt.model };
+      if (attempt.stage === "fallback") {
+        if (!skipPrimary) logWarn("fallback compaction succeeded");
+        return { item, model: attempt.model, usedFallback: true };
+      }
+      return { item, model: attempt.model, usedFallback: false };
     } catch (err) {
       signal.throwIfAborted();
       failure = err;
@@ -553,6 +580,7 @@ async function foldRequest(body, ctx, blocking) {
           }
           let pos = 0;
           let slices = 0;
+          let preferFallback = false;
           let quality = sess?.quality || "model";
           let generatedBy = sess?.generatedBy || "";
           let reason = sess?.reason || "";
@@ -585,9 +613,11 @@ async function foldRequest(body, ctx, blocking) {
               const result = await compactWithFallback(
                 [...head, ...keptSys, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, chosen)],
                 targetModel, reqMeta, opts, controller.signal, deadline,
+                { sliceIndex: slices - 1, preferFallback },
               );
               item = result.item;
               generatedBy = result.model;
+              if (result.usedFallback) preferFallback = true;
             } catch (err) {
               if (!opts.localFallbackEnabled || (controller.signal.aborted && !controller.signal.reason?.jobDeadline)) throw err;
               // Cover every remaining old item at once, preserving successful

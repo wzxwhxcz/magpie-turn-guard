@@ -11,7 +11,7 @@ const scenarios = [
   "cached-summary", "restart-cache", "branch-cache", "summary-failure", "summary-timeout",
   "cancel-summary", "cancel-shared-summary", "cancel-inference", "invalid-requests", "recursive-summary",
   "missing-credential", "missing-upstream", "provider-options", "group-bypass", "fallback-success", "local-recovery",
-  "local-timeout-recovery", "local-cache-retry", "multi-target-byte-cap", "dynamic-entry-exports",
+  "local-timeout-recovery", "local-cache-retry", "multi-slice-sticky-fallback", "multi-slice-tight-budget", "multi-target-byte-cap", "dynamic-entry-exports",
 ];
 const scenario = process.argv[2];
 if (!scenario) {
@@ -321,6 +321,65 @@ if (!scenario) {
       assert.equal(rejected, false, "the outer casa/group attempt must not be compacted or rejected");
     }
     assert.equal(inferences.length + summaries.length, 0);
+  } else if (scenario === "multi-slice-sticky-fallback") {
+    const huge = { ...long, input: [user("sticky fallback task"), ...rounds(260)] };
+    summaryFetch = (r) => r.parsed.model === "summary/primary"
+      ? new Response("primary unavailable", { status: 503 })
+      : summary("fallback handled slice");
+    const res = await call(await getFetch({
+      compactModel: "summary/primary",
+      fallbackEnabled: true,
+      fallbackModel: "summary/fallback",
+      compactTimeoutMs: 2000,
+      primaryAttemptTimeoutMs: 500,
+      fallbackAttemptTimeoutMs: 500,
+    }), huge);
+    assert.equal(res.status, 200);
+    assert.deepEqual(
+      summaries.map((r) => r.parsed.model),
+      ["summary/primary", "summary/fallback", "summary/fallback", "summary/fallback"],
+      "after primary fails on slice 1, subsequent slices in the same job must stick to fallback",
+    );
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(Object.values(state.sessions)[0].quality, "model");
+    assert.equal(Object.values(state.sessions)[0].generatedBy, "summary/fallback");
+  } else if (scenario === "multi-slice-tight-budget") {
+    const waitWithSignal = (ms, signal) => new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
+      const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+      const onAbort = () => { clearTimeout(t); reject(signal.reason); };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    const huge = { ...long, input: [user("tight budget task"), ...rounds(260)] };
+    let primaryCalls = 0;
+    summaryFetch = async (r) => {
+      if (r.parsed.model === "summary/primary") {
+        primaryCalls++;
+        await waitWithSignal(primaryCalls === 1 ? 380 : 240, r.signal);
+        return summary(`primary slice ${primaryCalls}`);
+      }
+      // Needs 230ms: would time out if remaining ~380ms were split 50/50,
+      // but succeeds when given the full remaining budget directly.
+      await waitWithSignal(230, r.signal);
+      return summary("fallback tight-budget slice");
+    };
+    const res = await call(await getFetch({
+      compactModel: "summary/primary",
+      fallbackEnabled: true,
+      fallbackModel: "summary/fallback",
+      compactTimeoutMs: 1000,
+      primaryAttemptTimeoutMs: 650,
+      fallbackAttemptTimeoutMs: 450,
+    }), huge);
+    assert.equal(res.status, 200);
+    assert.deepEqual(
+      summaries.map((r) => r.parsed.model),
+      ["summary/primary", "summary/primary", "summary/fallback"],
+      "slice 3 with tight remaining budget must skip primary and give full budget to fallback",
+    );
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(Object.values(state.sessions)[0].quality, "model");
+    assert.equal(Object.values(state.sessions)[0].generatedBy, "summary/fallback");
   } else if (scenario === "multi-target-byte-cap") {
     mkdirSync(join(root, ".config", "magpie", "icons"), { recursive: true });
     writeFileSync(join(root, ".config", "magpie", "icons", "freegg.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
