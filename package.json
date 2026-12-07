@@ -70,8 +70,8 @@
       "userThreshold": 18,
       "turnCap": 100,
       "turnThreshold": 90,
-      "bodyBytesThreshold": 409600,
-      "bodyBytesCap": 524288,
+      "bodyBytesThreshold": 1048576,
+      "bodyBytesCap": 2097152,
       "targets": {
         "xingchi": {
           "enabled": true
