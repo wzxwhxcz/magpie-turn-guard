@@ -95,6 +95,7 @@ if (!scenario) {
     // the real provider. The upstream fixture URL is no longer hit directly.
     assert.equal(url, "http://127.0.0.1:3425/v1/responses", "fork.2: inference must go through Magpie gateway");
     assert.equal(headers.get("authorization"), "Bearer fixture-gateway-key");
+    assert.equal(headers.get("user-agent"), "OpenAI/JS 7.59.0 dsh-profile/dsh-team", "fork.2: gateway call must carry dsh client identity");
     assert.equal(body.model, "xingchi/gpt-6.1-sol", "fork.2: gateway must receive provider-qualified model id");
     assert(!atCap(body.input, DEFAULTS), "an over-cap inference must never leave the wrapper");
     inferences.push(request);

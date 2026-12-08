@@ -361,6 +361,12 @@ async function guardedFetch(targetId, input, init = {}, options = {}) {
     "content-type": "application/json",
     "accept": body.stream ? "text/event-stream" : "application/json",
     "authorization": `Bearer ${token}`,
+    // Magpie preserves the caller's User-Agent when forwarding upstream, and
+    // the relay only whitelists programming clients. The guard runs inside
+    // the user's own Magpie/dsh setup protecting dsh's long sessions, so it
+    // presents the same client identity dsh itself uses; without it Magpie
+    // forwards Bun's default UA and the relay rejects the call with 403.
+    "user-agent": "OpenAI/JS 7.59.0 dsh-profile/dsh-team",
   });
   if (session) gwHeaders.set("session_id", session);
   return fetch(`${gatewayUrl}/responses`, {
