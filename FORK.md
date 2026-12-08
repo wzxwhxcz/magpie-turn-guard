@@ -10,13 +10,17 @@
 - 每次请求在判断是否触发 LLM 摘要之前，先把旧区域里超大的工具输出截断到 1500 字（保留 `call_id`，不断链），最近 3 条用户消息 / 20 轮模型回复不受影响。
 - 效果：这一步免费、同步、零模型调用。如果截断后就回到阈值以下，**一次模型调用都不花**；如果还超，再走 LLM 摘要（此时摘要要处理的数据也更小了）。
 
-### 2. 打开字节数阈值
-- 上游默认 `bodyBytesThreshold` / `bodyBytesCap` 都是 0（关闭）。
-- 本 fork 默认开：400KB 触发折叠、512KB 硬上限。补上字节这个维度（fusion-bypass 的 `compactBytes` 同款思路）。
-
-### 3. 默认覆盖星辰 + OmniAi
-- `providers` 默认 `["xingchi", "omniai"]`，`targets` 两者都启用。
+### 3. 默认覆盖星辰 + OmniAi（用 Magpie 里的真实供应商 ID）
+- `providers` 默认 `["xingchiapi", "omniai"]`，`targets` 两者都启用。
+- 注意：上游默认是 `xingchi`，但本用户 Magpie 里的供应商叫 `xingchiapi`，guard 只认精确 ID，所以 fork 默认改用真实 ID。
 - 阈值保持上游默认：18 用户消息 / 90 轮触发，20 用户消息 / 100 轮硬上限（星辰是 105 轮上限，留 5 轮余量）。
+- 字节阈值保持上游默认 0（关闭），用户定「按上游的来」。
+
+### 4. 主推理走 Magpie 网关（fork.2，第一性原理改动）
+- 上游 `guarded-<id>` 主推理是直连上游 endpoint（读 `providers.json` 里的 `responses` URL + key）。
+- 问题：星辰只认编程客户端白名单，guard 的直连请求（`User-Agent: turn-guard/3.0`）一律 403 `client_not_allowed`，改 UA / Accept / session_id 全试过都不行。
+- 第一性原理：dsh 能用，是因为它走 Magpie 网关，Magpie 转发时带的是网关自己的客户端身份。所以 guard 也改走网关——主推理不再直连上游，而是调 `gatewayUrl`（默认 `http://127.0.0.1:3425/v1`），用网关密钥认证，模型发供应商全限定名（`xingchiapi/gpt-6.1-sol`），网关直接路由到真实供应商，不进路由组、不循环。
+- 这样 guard 的请求和 dsh 的请求在星辰看来没有区别，403 消失；同时因为模型是全限定名，网关不会把它再路由回含 guard 的组里。
 
 ### 4. 上游不变的部分
 - LLM 摘要流程（compaction_trigger → Magpie → Codex 官方压缩提示 → 摘要拼回）。

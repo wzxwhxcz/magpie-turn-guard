@@ -90,9 +90,12 @@ if (!scenario) {
       summaries.push(request);
       return summaryFetch(request);
     }
-    assert.equal(url, "https://upstream.fixture.test/v1/responses", "inference must connect directly to Xingchi upstream");
-    assert.equal(headers.get("authorization"), "Bearer fixture-xingchi-key");
-    assert.equal(body.model, "gpt-6.1-sol", "direct upstream must receive bare model id without provider prefix");
+    // fork.2: main inference also goes through Magpie's gateway (like dsh),
+    // with the provider-qualified model, so the gateway routes straight to
+    // the real provider. The upstream fixture URL is no longer hit directly.
+    assert.equal(url, "http://127.0.0.1:3425/v1/responses", "fork.2: inference must go through Magpie gateway");
+    assert.equal(headers.get("authorization"), "Bearer fixture-gateway-key");
+    assert.equal(body.model, "xingchi/gpt-6.1-sol", "fork.2: gateway must receive provider-qualified model id");
     assert(!atCap(body.input, DEFAULTS), "an over-cap inference must never leave the wrapper");
     inferences.push(request);
     return inferenceFetch(request);
@@ -136,9 +139,9 @@ if (!scenario) {
     assert.equal(h.get("cookie"), null);
     assert.equal(h.get("x-api-key"), null);
     assert.equal(h.get("session_id"), "s2");
-    assert.equal(h.get("originator"), "codex_exec");
-    assert.equal(h.get("user-agent"), "codex_exec/fixture");
-    assert.deepEqual(inferences[0].parsed, { ...short, model: "gpt-6.1-sol" });
+    // fork.2: upstream.headers (originator / user-agent) are no longer
+    // applied to inference; the gateway forwards with its own identity.
+    assert.deepEqual(inferences[0].parsed, { ...short, model: "xingchi/gpt-6.1-sol" });
     push.enqueue(new TextEncoder().encode("first chunk\n"));
     const reader = res.body.getReader();
     assert.equal(new TextDecoder().decode((await reader.read()).value), "first chunk\n");
@@ -403,10 +406,11 @@ if (!scenario) {
         freeggSummaries.push(body);
         return summary("compact byte-capped freegg history");
       }
-      assert.equal(url, "https://freegg.fixture.test/v1/responses");
-      assert.equal(headers.get("authorization"), "Bearer fixture-freegg-key");
-      assert.equal(headers.get("x-custom"), "yes");
-      assert.equal(body.model, "gpt-6.2-sol");
+      // fork.2: inference goes through Magpie gateway with provider-qualified model.
+      assert.equal(url, "http://127.0.0.1:3425/v1/responses");
+      assert.equal(headers.get("authorization"), "Bearer fixture-gateway-key");
+      // fork.2: upstream.headers (x-custom) no longer applied; gateway forwards.
+      assert.equal(body.model, "freegg/gpt-6.2-sol");
       assert(Buffer.byteLength(init.body, "utf8") < 24000, "folded payload must stay below freegg byte cap");
       freeggInferences.push(body);
       return upstream();
