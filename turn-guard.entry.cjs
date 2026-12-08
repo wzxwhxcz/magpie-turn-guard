@@ -55,7 +55,9 @@ function discoverTargets() {
     }
     break;
   }
-  return ["xingchi"];
+  // fork.2: plugins.json usually carries no options; fall back to the real
+  // Magpie provider ids (xingchiapi, omniai), not the old xingchi alias.
+  return ["omniai", "xingchiapi"];
 }
 
 let providerModulePromise;

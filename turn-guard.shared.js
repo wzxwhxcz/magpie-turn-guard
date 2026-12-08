@@ -2,7 +2,10 @@
 export const GUARDED_PREFIX = "guarded-";
 
 export const DEFAULTS = {
-  providers: ["xingchi", "omniai"],
+  // Keep both the legacy alias id and the real Magpie provider id so the
+  // hook protects direct calls to either; the guarded providers themselves
+  // register only for the real ids (see entry.cjs fallback).
+  providers: ["xingchi", "xingchiapi", "omniai"],
   userThreshold: 18,
   turnThreshold: 90,
   userCap: 20,
@@ -22,7 +25,7 @@ export const DEFAULTS = {
   localRecoveryRetryMs: 60000,
   retryCooldownMs: 15000,
   gatewayUrl: "http://127.0.0.1:3425/v1",
-  targets: { xingchi: { enabled: true }, omniai: { enabled: true } },
+  targets: { xingchi: { enabled: true }, xingchiapi: { enabled: true }, omniai: { enabled: true } },
 };
 
 export const TARGET_OVERRIDE_KEYS = [
