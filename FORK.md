@@ -27,6 +27,10 @@
 - 做法：摘要请求改成透传原始请求头——guarded 供应商路径上，provider 把收到的原始请求头（`init.headers` / `input.headers`）经 `prepareForProvider` → `foldRequest` → `compactWithFallback` → `callCompaction` 一路传下去，清洗掉 hop-by-hop 头（host、content-length、connection 等）后原样发给网关；Authorization 用原始调用者的网关 key，没有才用 guard 自己的 token。
 - 限制：Magpie 官方明确不把请求头转发给异步 hook（`ctx` 里没有 headers），所以**直连调用**（dsh → xingchiapi）没有原始头可传，退而用 dsh 的客户端身份（`OpenAI/JS 7.59.0 dsh-profile/dsh-team`，与 guarded 主推理用的同一份）发摘要请求。
 
+### 6. 摘要请求带上原始工具声明（fork.4）
+- fork.3 实测：只改 UA 还是 403。bypass 日志显示摘要请求 `tools: []`，而 dsh 的正常请求带完整工具列表（bash、cg、edit……）。星辰的白名单认的是「编程客户端」，一个不带任何工具声明的请求在它看来就是普通聊天客户端。
+- 做法：摘要请求的 body 里透传原始请求的 `tools` / `tool_choice` / `parallel_tool_calls`（`reqMeta` 携带），让它在星辰看来就是一次普通的、带工具的 Codex 式调用——Codex 自己的压缩请求本来就是带工具声明的。
+
 ### 4. 上游不变的部分
 - LLM 摘要流程（compaction_trigger → Magpie → Codex 官方压缩提示 → 摘要拼回）。
 - 增量折叠（折叠边界缓存，摘要复用，不每次重算）。

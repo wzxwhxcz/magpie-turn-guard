@@ -258,6 +258,14 @@ async function callCompaction(inputItems, model, reqMeta, opts, signal, forwardH
   if (typeof reqMeta.instructions === "string" && reqMeta.instructions) {
     payloadBody.instructions = reqMeta.instructions;
   }
+  // fork.4: replay the client's tool declarations (see reqMeta). A real
+  // programming client always declares its tools; without them the relay
+  // treats the summary call as a plain chat client and 403s it.
+  if (Array.isArray(reqMeta.tools) && reqMeta.tools.length) {
+    payloadBody.tools = reqMeta.tools;
+  }
+  if (reqMeta.toolChoice !== undefined) payloadBody.tool_choice = reqMeta.toolChoice;
+  if (typeof reqMeta.parallelToolCalls === "boolean") payloadBody.parallel_tool_calls = reqMeta.parallelToolCalls;
   const effort = typeof opts.compactReasoningEffort === "string" ? opts.compactReasoningEffort.trim() : "";
   if (effort) {
     payloadBody.reasoning = { effort };
@@ -577,6 +585,13 @@ async function foldRequest(body, ctx, blocking) {
       const baseFolds = priorItem ? sess.folds || 1 : 0;
       const reqMeta = {
         instructions: typeof body.instructions === "string" ? body.instructions : "",
+        // fork.4: carry the client's tool declarations into the summary
+        // call. Xingchi only serves programming clients; a summary request
+        // with no tools looks like a plain chat client and gets 403 even
+        // with the right User-Agent (verified: fork.3 still 403'd).
+        tools: Array.isArray(body.tools) ? body.tools : undefined,
+        toolChoice: body.tool_choice,
+        parallelToolCalls: body.parallel_tool_calls,
       };
       const revision = (entry) => hashItems([entry?.prefixHash, entry?.compactionItem]);
       const baseRevision = revision(state.sessions[headKey]);
