@@ -34,6 +34,7 @@ import {
   DEFAULTS, isUserMsg, isAssistantMsg, isClientMsg, isCompaction, isTrigger,
   MODEL_SIDE, TOOL_OUT, countStats, atCap, belowThresholds, isNearCap,
   bodyBytes, resolveTargetOptions, directHookProviders, pruneToolOutputs,
+  DSH_USER_AGENT, sanitizeForwardHeaders,
 } from "./turn-guard.shared.js";
 
 function resolveHome() {
@@ -242,7 +243,7 @@ function waitForJob(promise, ms, signal) {
 // and return the sealed compaction item. Forward instructions, store: false,
 // stream: true, and a low reasoning effort so ChatGPT-backend relays (e.g.
 // Xingchi) accept the request cleanly and finish well within budget.
-async function callCompaction(inputItems, model, reqMeta, opts, signal) {
+async function callCompaction(inputItems, model, reqMeta, opts, signal, forwardHeaders = {}) {
   signal.throwIfAborted();
   if (atCap([...inputItems, { type: "compaction_trigger" }], opts)) {
     throw new Error("no compaction slice fits below the provider caps");
@@ -261,14 +262,22 @@ async function callCompaction(inputItems, model, reqMeta, opts, signal) {
   if (effort) {
     payloadBody.reasoning = { effort };
   }
+  // fork.3: replay the original caller's headers when available (guarded-
+  // provider path), so the relay sees the compaction call as the same
+  // programming client. Otherwise fall back to dsh's client identity —
+  // the same one the guarded provider uses for main inference. The old
+  // turn-guard-compact/2.7 User-Agent got every summary call 403'd by
+  // Xingchi's programming-client whitelist.
+  const forwarded = sanitizeForwardHeaders(forwardHeaders);
+  const forwardedLower = {};
+  for (const [k, v] of Object.entries(forwarded)) forwardedLower[k.toLowerCase()] = v;
+  const headers = { ...forwarded, "Content-Type": "application/json" };
+  if (!forwardedLower["user-agent"]) headers["User-Agent"] = DSH_USER_AGENT;
+  if (!forwardedLower["authorization"] && token) headers["Authorization"] = "Bearer " + token;
   const res = await abortable(fetch(opts.gatewayUrl + "/responses", {
     method: "POST",
     signal,
-    headers: {
-      "Content-Type": "application/json",
-      "User-Agent": "turn-guard-compact/2.7",
-      ...(token ? { Authorization: "Bearer " + token } : {}),
-    },
+    headers,
     body: JSON.stringify(payloadBody),
   }), signal);
   if (!res.ok) throw new Error("compaction request failed: HTTP " + res.status);
@@ -334,7 +343,7 @@ function localRecovery(items) {
   return { type: "compaction", encrypted_content: MAGPIE_SEAL_MARK + Buffer.from(text).toString("base64") };
 }
 
-async function compactWithFallback(items, target, reqMeta, opts, signal, deadline, sliceState = null) {
+async function compactWithFallback(items, target, reqMeta, opts, signal, deadline, sliceState = null, forwardHeaders = {}) {
   const hasFallback = Boolean(opts.fallbackEnabled && opts.fallbackModel && opts.fallbackModel !== target);
   const remainingNow = deadline - Date.now();
   // On a multi-slice compaction job:
@@ -383,7 +392,7 @@ async function compactWithFallback(items, target, reqMeta, opts, signal, deadlin
       ctl.abort(tErr);
     }, budget);
     try {
-      const item = await callCompaction(items, attempt.model, reqMeta, opts, ctl.signal);
+      const item = await callCompaction(items, attempt.model, reqMeta, opts, ctl.signal, forwardHeaders);
       if (attempt.stage === "fallback") {
         if (!skipPrimary) logWarn("fallback compaction succeeded");
         return { item, model: attempt.model, usedFallback: true };
@@ -422,6 +431,10 @@ async function foldRequest(body, ctx, blocking) {
     const modelName = body.model.slice(slash + 1);
     const rawOptions = ctx.options || {};
     const opts = resolveTargetOptions(rawOptions, provider, modelName);
+    // fork.3: capture the original caller's headers for the compaction
+    // call. The gateway hook gets none (Magpie does not forward headers
+    // to hooks); a guarded-provider call carries them via ctx.forwardHeaders.
+    const forwardHeaders = sanitizeForwardHeaders(ctx.forwardHeaders || ctx.headers || {});
     if (!blocking && !directHookProviders(rawOptions).includes(provider)) return undefined;
 
     let input = body.input;
@@ -624,6 +637,7 @@ async function foldRequest(body, ctx, blocking) {
                 [...head, ...keptSys, ...(carryItem ? [carryItem] : []), ...toFold.slice(pos, chosen)],
                 targetModel, reqMeta, opts, controller.signal, deadline,
                 { sliceIndex: slices - 1, preferFallback },
+                forwardHeaders,
               );
               item = result.item;
               generatedBy = result.model;

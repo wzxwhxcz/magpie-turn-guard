@@ -90,5 +90,5 @@
     "test:integration": "bun scripts/test-provider-integration.js",
     "test:catalog": "bun scripts/test-provider-catalog.js"
   },
-  "version": "3.0.0-fork.2"
+  "version": "3.0.0-fork.3"
 }

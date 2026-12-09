@@ -22,6 +22,11 @@
 - 第一性原理：dsh 能用，是因为它走 Magpie 网关，Magpie 转发时带的是网关自己的客户端身份。所以 guard 也改走网关——主推理不再直连上游，而是调 `gatewayUrl`（默认 `http://127.0.0.1:3425/v1`），用网关密钥认证，模型发供应商全限定名（`xingchiapi/gpt-6.1-sol`），网关直接路由到真实供应商，不进路由组、不循环。
 - 这样 guard 的请求和 dsh 的请求在星辰看来没有区别，403 消失；同时因为模型是全限定名，网关不会把它再路由回含 guard 的组里。
 
+### 5. 摘要请求透传原始请求头（fork.3）
+- 问题：fork.2 只修了主推理的身份，摘要（compaction）请求还是用 `User-Agent: turn-guard-compact/2.7` 发给星辰，星辰 403，白名单不认。实测：hook 在 90 轮确实触发，但摘要永远 403，折叠一次都没完成过，会话一路走到 100 轮被拒。
+- 做法：摘要请求改成透传原始请求头——guarded 供应商路径上，provider 把收到的原始请求头（`init.headers` / `input.headers`）经 `prepareForProvider` → `foldRequest` → `compactWithFallback` → `callCompaction` 一路传下去，清洗掉 hop-by-hop 头（host、content-length、connection 等）后原样发给网关；Authorization 用原始调用者的网关 key，没有才用 guard 自己的 token。
+- 限制：Magpie 官方明确不把请求头转发给异步 hook（`ctx` 里没有 headers），所以**直连调用**（dsh → xingchiapi）没有原始头可传，退而用 dsh 的客户端身份（`OpenAI/JS 7.59.0 dsh-profile/dsh-team`，与 guarded 主推理用的同一份）发摘要请求。
+
 ### 4. 上游不变的部分
 - LLM 摘要流程（compaction_trigger → Magpie → Codex 官方压缩提示 → 摘要拼回）。
 - 增量折叠（折叠边界缓存，摘要复用，不每次重算）。

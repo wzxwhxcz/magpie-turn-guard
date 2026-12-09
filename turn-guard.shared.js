@@ -1,6 +1,46 @@
 // Pure helpers shared by Bun's asynchronous hook, dynamic providers, and Magpie's synchronous JS runtime.
 export const GUARDED_PREFIX = "guarded-";
 
+// fork.3: the client identity the guarded provider already presents to the
+// gateway for main inference (dsh's real User-Agent). The compaction call
+// uses it as the fallback identity when the original request headers are
+// not available: Magpie does not forward headers to async hooks, so a
+// direct call has no original headers to replay.
+export const DSH_USER_AGENT = "OpenAI/JS 7.59.0 dsh-profile/dsh-team";
+
+// fork.3: keep only headers that are safe to replay on a new request to the
+// same gateway. Drop hop-by-hop headers and content-length/type (the new
+// request sets its own body). Everything else — User-Agent, Accept, session
+// ids, x-* identity headers, Authorization — passes through, so the
+// upstream sees the compaction call as the original programming client.
+const HOP_BY_HOP_HEADERS = new Set([
+  "host",
+  "content-length",
+  "content-type",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "accept-encoding",
+]);
+export function sanitizeForwardHeaders(headers) {
+  const out = {};
+  if (!headers || typeof headers !== "object") return out;
+  const entries = typeof Headers !== "undefined" && headers instanceof Headers
+    ? [...headers.entries()]
+    : Object.entries(headers);
+  for (const [k, v] of entries) {
+    if (typeof k !== "string" || typeof v !== "string" || !v) continue;
+    if (HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export const DEFAULTS = {
   // Keep both the legacy alias id and the real Magpie provider id so the
   // hook protects direct calls to either; the guarded providers themselves

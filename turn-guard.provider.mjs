@@ -16,6 +16,7 @@ import { dirname, extname, join } from "node:path";
 import { gatewayToken, prepareForProvider } from "./turn-guard.hooks.js";
 import {
   atCap,
+  DSH_USER_AGENT,
   guardedProviderId,
   isGuardedProviderId,
   isValidTargetId,
@@ -337,7 +338,10 @@ async function guardedFetch(targetId, input, init = {}, options = {}) {
   const incoming = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
   const session = incoming.get("x-turn-guard-session") || incoming.get("x-magpie-session") || incoming.get("x-session-id") || incoming.get("session_id") || "";
   const forwarded = { ...body, model: `${targetId}/${bareModel}` };
-  const prepared = await prepareForProvider(forwarded, { options: opts, signal, session }) || forwarded;
+  // fork.3: hand the original caller's headers to the fold job so the
+  // compaction call replays them (see hooks.js). The provider is the only
+  // place that ever sees them — Magpie does not forward headers to hooks.
+  const prepared = await prepareForProvider(forwarded, { options: opts, signal, session, forwardHeaders: Object.fromEntries(incoming.entries()) }) || forwarded;
   signal?.throwIfAborted();
   if (atCap(prepared.input, opts, prepared)) {
     const label = (targetId === "xingchi" || targetId === "xingchiapi") ? "Xingchi" : targetId;
@@ -366,7 +370,7 @@ async function guardedFetch(targetId, input, init = {}, options = {}) {
     // the user's own Magpie/dsh setup protecting dsh's long sessions, so it
     // presents the same client identity dsh itself uses; without it Magpie
     // forwards Bun's default UA and the relay rejects the call with 403.
-    "user-agent": "OpenAI/JS 7.59.0 dsh-profile/dsh-team",
+    "user-agent": DSH_USER_AGENT,
   });
   if (session) gwHeaders.set("session_id", session);
   return fetch(`${gatewayUrl}/responses`, {
