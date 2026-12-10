@@ -270,23 +270,26 @@ export const TOOL_OUT = new Set([
 ]);
 
 // A compaction item expands to one summary user message upstream.
+// fork.5: count EVERY model-side item as a turn — one assistant message
+// or one tool call — instead of collapsing consecutive model-side items
+// into a single turn. Xingchi's session limit counts model replies, and
+// for tool-heavy dsh sessions the collapsed count undercounts it ~3x
+// (observed 2026-12-10: a real session measured 35 collapsed turns while
+// Xingchi reported 100, so the hook never fired and the session died).
+// Counting outputs can only overcount, which folds early; undercounting
+// is fatal. Retention (keepRecentTurns) is now also in output units: a
+// folded request must stay under Xingchi's output-based cap, so keeping
+// 20 collapsed turns of tool-dense history would not fit.
 export function countStats(items, start = 0) {
   let users = 0;
   let turns = 0;
-  let inTurn = false;
   for (let i = start; i < items.length; i++) {
     const it = items[i];
     if (!it || typeof it !== "object") continue;
     if (isUserMsg(it) || isCompaction(it)) {
       users++;
-      inTurn = false;
     } else if (isAssistantMsg(it) || MODEL_SIDE.has(it.type)) {
-      if (!inTurn) {
-        turns++;
-        inTurn = true;
-      }
-    } else if (TOOL_OUT.has(it.type) || isClientMsg(it)) {
-      inTurn = false;
+      turns++;
     }
   }
   return { users, turns };

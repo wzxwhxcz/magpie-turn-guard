@@ -245,7 +245,10 @@ if (!scenario) {
         return response(n);
       };
       const result = await applied(parallel);
-      assert.equal(calls, 3);
+      // fork.5: output-based counting doubles the counted turns here
+      // (two parallel calls per round), so the same history needs twice
+      // as many slices under the per-slice turn cap.
+      assert.equal(calls, 6);
       assert.deepEqual(countStats(result.input), { users: 2, turns: 20 });
     } else if (scenario === "legacy-cache") {
       const raw = { ...body, input: [body.input[0], user("second user"), ...body.input.slice(1)] };
@@ -314,7 +317,9 @@ if (!scenario) {
         { type: "local_shell_call_output", call_id: "sh_1", output: "ok" },
         { type: "mcp_call", call_id: "m_1" },
       ];
-      assert.deepEqual(countStats(mixed), { users: 1, turns: 2 });
+      // fork.5: output-based counting — web_search_call, local_shell_call
+      // and mcp_call are three separate model outputs, not one collapsed turn.
+      assert.deepEqual(countStats(mixed), { users: 1, turns: 3 });
     }
     console.log(`PASS ${scenario} (${calls} summary calls)`);
   } finally {
